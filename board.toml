@@ -1001,6 +1001,10 @@ kernel_args = [
   # no-passcode state, which is 3 (Allenwdk/UniXNU-uke carries the same argument, added when the
   # lockdown session was being chased; docs/USB2-20261115.md records why).
   "aks-sls=3",
+  # Password sheets (System Settings): coreauthd needs AppleCredentialManager, which this machine has no SEP for. package/minimal-appleacm
+  # and minimal-applesep answer it, checking the password against the OpenDirectory hash that uke-sep-tool sync-od hands over at boot.
+  "acm=3",
+  "sep=3",
   "no-lc=1",
   "cs-lazy=1",
   "timebase-hz=24000000",
