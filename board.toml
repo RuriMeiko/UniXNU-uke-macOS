@@ -732,7 +732,9 @@ kernel_args = [
   # "uke-dpu-scanout=3",
   # "sheng-gpu-pool=1536",
   # Upstream macOS 27.3 display vsync & Data protection emulation (NativeLegacyDisplay + kpi_vfs):
-  "vsync=144",
+  # The firmware lights the panel at 120 Hz (INTF1/2 frame counters: 120/s); a 144 Hz promise made frames uneven.
+  # 144 Hz also needs the panel's timing switch: h-front-porch 113 -> 18 and DCS b2/b3 (stock dtbo, timing@144).
+  "vsync=120",
   "owner-dataprotect=1",
   # stage the owner-built NativeAdrenoMetal bundle (addon blob) into Data so the
   # render server opens a native Metal device; iconservicesagent then keeps
