@@ -1036,15 +1036,6 @@ static bool dpu9PresentImpl(void *ctx, const native_dpu::LayerDesc *layers, uint
         st->ctlFlushTestDone = true;
         st->hasLayout = false;
     }
-    if (dmaTest == 0 && curMode == 4 && layerCount > 1u) {
-        // Runtime kill-switch: disable hardware cursor overlay without reboot.
-        const int curIdx = findCursorLayerIdx(layers, layerCount);
-        if (curIdx > 0 && uint32_t(curIdx) + 1u == layerCount) {
-            layerCount = uint32_t(curIdx);
-        } else if (layerCount == 2u) {
-            layerCount = 1u;
-        }
-    }
     if (dmaTest >= 1 && dmaTest <= 4 && layerCount == 1u && layers && layers[0].active && layers[0].iova) {
         synth[0] = layers[0];
         synth[1].active = true;
@@ -1094,6 +1085,9 @@ static bool dpu9PresentImpl(void *ctx, const native_dpu::LayerDesc *layers, uint
     native_dpu::LayerDesc norm[native_dpu::kMaxLayers]{};
     normalizeSm7675Layers(layers, layerCount, norm);
     layers = norm;
+    // The caller always passes kMaxLayers slots, so a hidden cursor is an inactive slot, not a shorter list.
+    // Slot 1 is the cursor plane (CursorPlane=1); a real overlay in another slot is left alone.
+    if (dmaTest == 0 && curMode == 4 && findCursorLayerIdx(layers, layerCount) == 1) norm[1] = native_dpu::LayerDesc{};
 
     const native_dpu::FetchLayout nextLayout = native_dpu::FetchLayout::fromLayers(layers, layerCount, backgroundArgb);
     const bool curModeChanged = (curMode != st->lastCurMode);
@@ -1965,7 +1959,7 @@ bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes
 }
 
 volatile int32_t native_dpu9_dma_test = 0;
-volatile int32_t native_dpu9_cur_mode = 3; // default: single DMA0 unsplit with global OUT_XY.x (verified smooth across midline)
+volatile int32_t native_dpu9_cur_mode = 4; // default: no pointer on a touch tablet; 3 = single DMA0 unsplit (for a mouse, kern.unixnu_dpu9_cur_mode=3)
 
 #ifndef SHENG_DPU9_HOST_TEST
 extern "C" boolean_t ml_set_interrupts_enabled(boolean_t enable);
