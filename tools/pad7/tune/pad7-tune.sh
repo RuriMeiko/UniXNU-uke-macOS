@@ -1,0 +1,228 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# pad7-tune.sh: Reversible 8 GB RAM, thermal/smoothness profile, and live sysctl tool for Xiaomi Pad 7 (SM7675 / macOS 27).
+# Usage:
+#   pad7-tune.sh [--dry-run] status
+#   pad7-tune.sh [--dry-run] profile <cool|balanced|max>
+#   pad7-tune.sh [--dry-run] lean-8gb <apply|revert|status>
+#   pad7-tune.sh [--dry-run] wallpaper <static|dynamic>
+#   pad7-tune.sh [--dry-run] fastboot [--reboot]
+set -eu
+
+DRY_RUN=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run|-n) DRY_RUN=1; shift ;;
+    *) break ;;
+  esac
+done
+
+STATE_DIR=/var/db/pad7-tune
+LEAN_DAEMONS="
+com.apple.netbiosd
+com.apple.spindump
+com.apple.ReportCrash.Root
+com.apple.SubmitDiagInfo
+com.apple.analyticsd
+"
+
+run() {
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '[dry-run] %s\n' "$*"
+    return 0
+  fi
+  "$@"
+}
+
+set_sysctl() {
+  key="$1"; val="$2"
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '[dry-run] sysctl -w %s=%s\n' "$key" "$val"
+    return 0
+  fi
+  if sysctl -n "$key" >/dev/null 2>&1; then
+    sysctl -w "$key=$val"
+  else
+    printf 'skip (unavailable): %s\n' "$key" >&2
+  fi
+}
+
+require_root() {
+  if [ "$DRY_RUN" = "0" ] && [ "$(id -u)" -ne 0 ]; then
+    echo "pad7-tune: must run as root (or pass --dry-run)" >&2
+    exit 1
+  fi
+}
+
+cmd_status() {
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '[dry-run] status: reading SM7675 sysctls, memory pressure, and daemon states\n'
+    return 0
+  fi
+  echo "=== Xiaomi Pad 7 Live Status ==="
+  for k in \
+    kern.unixnu_gpu_dcvs \
+    kern.unixnu_cpu_sched \
+    kern.unixnu_sched_place \
+    kern.unixnu_cpu_touch_ms \
+    kern.unixnu_cpu_frame_ms \
+    kern.unixnu_cpu_frame_pct \
+    kern.unixnu_cpu_hold_ms \
+    kern.unixnu_panel_hz \
+    kern.unixnu_dpu9_cct \
+    kern.unixnu_dpu9_truetone \
+    kern.unixnu_screen_off \
+    hw.unixnu_dpu_ubwc_scanout
+  do
+    v=$(sysctl -n "$k" 2>/dev/null || echo "n/a")
+    printf '%-28s = %s\n' "$k" "$v"
+  done
+  if [ -f "$STATE_DIR/profile" ]; then
+    printf '%-28s = %s\n' "pad7.profile" "$(cat "$STATE_DIR/profile")"
+  fi
+  if command -v pmset >/dev/null 2>&1; then
+    echo "--- Battery ---"
+    pmset -g batt | sed 's/^/  /'
+  fi
+  if command -v memory_pressure >/dev/null 2>&1; then
+    echo "--- Memory ---"
+    memory_pressure | grep -E 'free percentage|Pages|System-wide' | head -6 | sed 's/^/  /'
+  fi
+}
+
+cmd_profile() {
+  mode="${1:-}"
+  case "$mode" in
+    cool)
+      # Cool & battery-friendly: 120 Hz, short touch boost, low drawing floor, quick drop to E-cores
+      hz=120; touch_ms=120; frame_ms=40; frame_pct=45; hold_ms=40; place=3
+      ;;
+    balanced)
+      # Daily driver default: 120 Hz, snappy touch boost, moderate drawing floor
+      hz=120; touch_ms=220; frame_ms=80; frame_pct=65; hold_ms=80; place=3
+      ;;
+    max)
+      # Maximum smoothness: 144 Hz, longer touch/frame boost, higher P/X4 floor
+      hz=144; touch_ms=350; frame_ms=150; frame_pct=85; hold_ms=140; place=3
+      ;;
+    *)
+      echo "Usage: pad7-tune.sh profile <cool|balanced|max>" >&2
+      exit 2
+      ;;
+  esac
+  require_root
+  set_sysctl kern.unixnu_sched_place "$place"
+  set_sysctl kern.unixnu_cpu_touch_ms "$touch_ms"
+  set_sysctl kern.unixnu_cpu_frame_ms "$frame_ms"
+  set_sysctl kern.unixnu_cpu_frame_pct "$frame_pct"
+  set_sysctl kern.unixnu_cpu_hold_ms "$hold_ms"
+  set_sysctl kern.unixnu_panel_hz "$hz"
+  if [ "$DRY_RUN" = "0" ]; then
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$mode" > "$STATE_DIR/profile"
+  else
+    printf '[dry-run] save profile=%s to %s/profile\n' "$mode" "$STATE_DIR"
+  fi
+}
+
+cmd_lean_8gb() {
+  act="${1:-status}"
+  case "$act" in
+    apply)
+      require_root
+      run tailspin disable
+      for d in $LEAN_DAEMONS; do
+        run launchctl disable "system/$d"
+        run launchctl bootout "system/$d" || true
+      done
+      # Keep Spotlight from burning CPU indexing non-user system paths if mdutil exists
+      run mdutil -i off /Volumes/AppCryptex || true
+      if [ "$DRY_RUN" = "0" ]; then
+        mkdir -p "$STATE_DIR"
+        date '+%Y-%m-%d %H:%M:%S' > "$STATE_DIR/lean-8gb.applied"
+      else
+        printf '[dry-run] record lean-8gb state in %s/lean-8gb.applied\n' "$STATE_DIR"
+      fi
+      ;;
+    revert)
+      require_root
+      run tailspin enable
+      for d in $LEAN_DAEMONS; do
+        run launchctl enable "system/$d"
+      done
+      if [ "$DRY_RUN" = "0" ]; then
+        rm -f "$STATE_DIR/lean-8gb.applied"
+      else
+        printf '[dry-run] remove %s/lean-8gb.applied\n' "$STATE_DIR"
+      fi
+      ;;
+    status)
+      if [ "$DRY_RUN" = "1" ]; then
+        printf '[dry-run] lean-8gb status\n'
+        return 0
+      fi
+      if [ -f "$STATE_DIR/lean-8gb.applied" ]; then
+        echo "lean-8gb: applied ($(cat "$STATE_DIR/lean-8gb.applied"))"
+      else
+        echo "lean-8gb: not applied"
+      fi
+      for d in $LEAN_DAEMONS; do
+        st=$(launchctl print-disabled system 2>/dev/null | grep "\"$d\"" || echo "  \"$d\" => enabled (default)")
+        printf '%s\n' "$st"
+      done
+      ;;
+    *)
+      echo "Usage: pad7-tune.sh lean-8gb <apply|revert|status>" >&2
+      exit 2
+      ;;
+  esac
+}
+
+cmd_wallpaper() {
+  mode="${1:-}"
+  case "$mode" in
+    static)
+      # Stop aerial live wallpaper playback (saves ~4-5 CPU cores when HW video decode is off)
+      run defaults write com.apple.wallpaper AerialsPaused -bool true
+      run killall WallpaperVideoExtension || true
+      ;;
+    dynamic)
+      run defaults delete com.apple.wallpaper AerialsPaused || true
+      run killall WallpaperAgent || true
+      ;;
+    *)
+      echo "Usage: pad7-tune.sh wallpaper <static|dynamic>" >&2
+      exit 2
+      ;;
+  esac
+}
+
+cmd_fastboot() {
+  do_reboot=0
+  if [ "${1:-}" = "--reboot" ]; then do_reboot=1; fi
+  require_root
+  set_sysctl kern.unixnu_next_boot 1
+  if [ "$do_reboot" = "1" ]; then
+    run shutdown -r now
+  else
+    echo "Fastboot armed for next restart (pass --reboot to restart immediately)."
+  fi
+}
+
+cmd="${1:-status}"
+if [ $# -gt 0 ]; then shift; fi
+case "$cmd" in
+  status)    cmd_status "$@" ;;
+  profile)   cmd_profile "$@" ;;
+  lean-8gb)  cmd_lean_8gb "$@" ;;
+  wallpaper) cmd_wallpaper "$@" ;;
+  fastboot)  cmd_fastboot "$@" ;;
+  -h|--help|help)
+    sed -n '3,10p' "$0"
+    ;;
+  *)
+    echo "Unknown command: $cmd" >&2
+    sed -n '3,10p' "$0" >&2
+    exit 2
+    ;;
+esac

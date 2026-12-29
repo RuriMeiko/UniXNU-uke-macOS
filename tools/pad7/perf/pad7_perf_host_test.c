@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Linux/macOS host unit tests for pad7_perf_policy.h.
+#include "pad7_perf_policy.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+static unsigned gChecks = 0;
+#define CHECK(cond) do { \
+    ++gChecks; \
+    if (!(cond)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); exit(1); } \
+} while (0)
+
+int main(void) {
+    // 1. Parser tests (exact format emitted by package/UkeDpu9Sysctl.c)
+    int32_t temp = 0, busy = 0, mhz = 0;
+    CHECK(pad7_parse_gpu_dcvs(
+        "lvl=4 mhz=650 busy=42% active_floor=1 eff_top=6 temp=64.2C early_wakes=0 therm_caps=0",
+        &temp, &busy, &mhz));
+    CHECK(temp == 642 && busy == 42 && mhz == 650);
+
+    CHECK(pad7_parse_gpu_dcvs(
+        "lvl=1 mhz=315 busy=0% active_floor=0 eff_top=6 temp=na early_wakes=0 therm_caps=0",
+        &temp, &busy, &mhz));
+    CHECK(temp == INT32_MIN && busy == 0 && mhz == 315);
+
+    CHECK(!pad7_parse_gpu_dcvs("", &temp, &busy, &mhz));
+    CHECK(pad7_parse_mode("cool\n") == PAD7_MODE_COOL);
+    CHECK(pad7_parse_mode("balanced") == PAD7_MODE_BALANCED);
+    CHECK(pad7_parse_mode("max") == PAD7_MODE_MAX);
+    CHECK(pad7_parse_mode("auto") == PAD7_MODE_AUTO);
+    CHECK(pad7_parse_mode("unknown") == PAD7_MODE_AUTO);
+
+    // 2. AUTO mode: cool + active -> 144 Hz; idle >= 4s after dwell -> 120 Hz
+    Pad7PerfState st;
+    pad7_perf_init(&st);
+    Pad7PerfInput in = {
+        .gpu_temp_dC = 550, .gpu_busy_pct = 20, .gpu_mhz = 500,
+        .batt_pct = 80, .on_battery = true, .screen_off = false,
+        .idle_sec = 0, .now_ms = 1000, .mode = PAD7_MODE_AUTO,
+    };
+    Pad7PerfTarget t = pad7_perf_step(&st, &in);
+    CHECK(t.panel_hz == 144 && t.thermal == PAD7_THERMAL_NORMAL && t.frame_pct == 75);
+
+    // Idle 5s but only 2s elapsed since last switch -> dwell holds 144 Hz (no flicker)
+    in.idle_sec = 5; in.now_ms = 3000;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.panel_hz == 144);
+
+    // After 5s dwell -> cleanly steps down to 120 Hz
+    in.now_ms = 6500;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.panel_hz == 120 && t.frame_pct == 60);
+
+    // 3. Thermal hysteresis: enter WARM at 68.0C, stay WARM at 65.0C, exit at 63.0C
+    in.idle_sec = 0; in.now_ms = 12000; in.gpu_temp_dC = 680;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 120 && t.frame_pct <= 55);
+
+    in.now_ms = 18000; in.gpu_temp_dC = 650;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 120);
+
+    in.now_ms = 24000; in.gpu_temp_dC = 630;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.thermal == PAD7_THERMAL_NORMAL && t.panel_hz == 144);
+
+    // 4. HOT safety override: even MAX mode drops to 120 Hz immediately (bypassing dwell!)
+    in.mode = PAD7_MODE_MAX; in.now_ms = 25000; in.gpu_temp_dC = 755;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.thermal == PAD7_THERMAL_HOT && t.panel_hz == 120 && t.frame_pct == 35 && t.touch_ms == 80);
+
+    // Cooling down to 68.5C moves HOT -> WARM, then <=63.0C restores NORMAL -> 144 Hz in MAX
+    in.now_ms = 31000; in.gpu_temp_dC = 685;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 144);
+
+    in.now_ms = 37000; in.gpu_temp_dC = 620;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.thermal == PAD7_THERMAL_NORMAL && t.panel_hz == 144 && t.frame_pct == 85);
+
+    // 5. Low battery <= 20% on battery caps AUTO to 120 Hz cool profile; plugging AC restores 144 Hz
+    in.mode = PAD7_MODE_AUTO; in.batt_pct = 18; in.on_battery = true; in.now_ms = 43000;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.panel_hz == 120 && t.frame_pct == 45);
+
+    in.on_battery = false; in.now_ms = 49000;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.panel_hz == 144);
+
+    // 6. Screen off immediately drops boosts to floor
+    in.screen_off = true; in.now_ms = 50000;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.panel_hz == 120 && t.touch_ms == 0 && t.frame_ms == 0 && t.frame_pct == 20 && t.hold_ms == 10);
+
+    printf("PASS pad7_perf_policy host tests: %u checks\n", gChecks);
+    return 0;
+}
