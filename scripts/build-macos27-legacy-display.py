@@ -907,7 +907,7 @@ if (KITS / 'UkeDpu9Backend.cpp').is_file():
     compile_cpp(KITS / 'UkeDpu9Backend.cpp', DPU9_OUT / 'UkeDpu9Backend.o',
                 ('-Oz', '-I', str(KITS), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(dpu9_inc)))
     extra_objects.append(DPU9_OUT / 'UkeDpu9Backend.o')
-    for sysctl_source in ('UkeDpu9Sysctl', 'UkeNextBoot'):
+    for sysctl_source in ('UkeDpu9Sysctl', 'UkeNextBoot', 'UkeScreenSysctl'):
         if not (KITS / f'{sysctl_source}.c').is_file():
             continue
         bsd_rec = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_sysctl.o.json').read_text().rstrip().rstrip(','))

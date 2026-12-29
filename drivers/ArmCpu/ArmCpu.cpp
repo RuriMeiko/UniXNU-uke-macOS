@@ -1202,6 +1202,10 @@ extern "C" int armcpu_sleep_register (const struct armcpu_sleep_board *board)
   return 0;
 }
 
+// The wake-after time of the next sleeps, over the boot argument's (0 none).
+extern "C" void armcpu_sleep_set_wake_after (uint32_t seconds) { __atomic_store_n (&gSleepWakeAfterS, seconds, __ATOMIC_RELEASE); }
+extern "C" uint32_t armcpu_sleep_get_wake_after (void) { return __atomic_load_n (&gSleepWakeAfterS, __ATOMIC_ACQUIRE); }
+
 extern "C" int armcpu_sleep_register_poll (const struct armcpu_sleep_poll *poll)
 {
   if (!gSleepEnabled) { return KERN_NOT_SUPPORTED; }

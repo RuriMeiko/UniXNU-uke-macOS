@@ -29,6 +29,7 @@ extern "C" {
 extern const uint8_t native_touch_firmware[] __attribute__((weak_import));
 extern const uint32_t native_touch_firmware_size __attribute__((weak_import));
 extern bool uke_keyboard_lid_closed(void) __attribute__((weak_import));
+extern bool uke_screen_is_off(void) __attribute__((weak_import));
 }
 
 extern "C" {
@@ -733,7 +734,9 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_loop_step = 7;
                 native_touch_frames = native_touch_frames + 1;
                 if (n >= 0) {
-                    const bool lidClosed = uke_keyboard_lid_closed && uke_keyboard_lid_closed();
+                    // A dark screen takes no touches either: only the power key turns it on.
+                    const bool lidClosed = (uke_keyboard_lid_closed && uke_keyboard_lid_closed()) ||
+                                           (uke_screen_is_off && uke_screen_is_off());
                     const enum touch_lid_action lidAction = touch_lid_gate_step(&lidGate, lidClosed);
                     if (lidAction == TouchLidPass) {
                         native_touch_contacts = static_cast<uint32_t>(n);

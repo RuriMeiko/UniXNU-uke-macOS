@@ -38,6 +38,27 @@ bool gPowerWake, gLidWake, gSleepActive, gPowerSleepRequested, gPowerCancelWake;
 bool gPsciHasOff, gPsciHasReset, gPsciHasReset2_32, gPsciHasReset2_64;
 unsigned int gShutdownFallbackType;
 uint32_t gWakeIntid;
+
+// The screen as the power key and uke-screend see it. Mode 0: a short press asks for system sleep, as before. Mode 1 (set by the daemon):
+// a short press only turns the screen off, the network stays up, and the daemon decides about system sleep later.
+IOLock *gScreenLock;
+uint32_t gScreenMode, gScreenOff, gScreenSeq;
+
+bool screenOff() {return __atomic_load_n(&gScreenMode, __ATOMIC_ACQUIRE) && __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE);}
+uint32_t screenWord() {return (gScreenSeq & 0x7fffffffu) << 1 | (gScreenOff ? 1u : 0u);}
+
+bool setScreenOff(bool off) {
+    if (!gScreenLock) return false;
+    IOLockLock(gScreenLock);
+    const bool changed = (gScreenOff != 0) != off;
+    if (changed) {
+        __atomic_store_n(&gScreenOff, off ? 1u : 0u, __ATOMIC_RELEASE);
+        ++gScreenSeq;
+        IOLockWakeup(gScreenLock, &gScreenSeq, false);
+    }
+    IOLockUnlock(gScreenLock);
+    return changed;
+}
 constexpr uint32_t kLidPollMs = 200;
 constexpr uint32_t kPsciFeatures = 0x8400000au;
 constexpr uint32_t kPsciSystemOff = 0x84000008u;
@@ -220,7 +241,9 @@ IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_
                 root->claimSystemWakeEvent(root, kIOPMWakeEventSource, "Uke cover opened");
             }
         }
-        uke_sleep_backlight(message);
+        if (__atomic_load_n(&gPowerWake, __ATOMIC_ACQUIRE) || __atomic_load_n(&gLidWake, __ATOMIC_ACQUIRE)) setScreenOff(false);
+        // A timed wake with the screen off stays dark; the saved brightness waits for the power key.
+        if (!screenOff()) uke_sleep_backlight(message);
         break;
     }
     case kIOMessageSystemHasPoweredOn: {
@@ -237,7 +260,7 @@ IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_
               powerWake, lidWake, stats.last_reason, stats.last_intid,
               durationMs, stats.entries, stats.ticks, stats.spurious, stats.masked, stats.unarmed,
               stats.cpu_off_failures, stats.phase);
-        uke_sleep_backlight(message);
+        if (!screenOff()) uke_sleep_backlight(message);
         if (powerWake) uke_buttons_resume();
         uke_wifi_sleep_resume();
         uke_wifi_wpss_resume();
@@ -284,11 +307,56 @@ extern "C" bool uke_platform_sleep_ready(void) {
 }
 
 extern "C" bool uke_sleep_power_is_blanked(void) {
-    return __atomic_load_n(&gPowerSleepRequested, __ATOMIC_ACQUIRE) ||
+    return screenOff() || __atomic_load_n(&gPowerSleepRequested, __ATOMIC_ACQUIRE) ||
            __atomic_load_n(&gSleepActive, __ATOMIC_ACQUIRE);
 }
 
+extern "C" bool uke_screen_is_off(void) {return screenOff();}
+extern "C" uint32_t uke_screen_mode(void) {return __atomic_load_n(&gScreenMode, __ATOMIC_ACQUIRE);}
+extern "C" int uke_screen_set_mode(uint32_t mode) {
+    if (!gScreenLock) return -1;
+    __atomic_store_n(&gScreenMode, mode ? 1u : 0u, __ATOMIC_RELEASE);
+    return 0;
+}
+
+// What macOS did to its display by itself (idle timer, user activity), reported by the daemon.
+extern "C" int uke_screen_set_off(bool off) {
+    if (!gScreenLock) return -1;
+    if (!setScreenOff(off)) return 0;
+    if (off) {
+        if (uke_backlight_power_blank) uke_backlight_power_blank();
+    } else if (uke_backlight_power_unblank) {
+        uke_backlight_power_unblank();
+    }
+    return 0;
+}
+
+// *now: bit 0 = off, above it a count of changes. Returns when that differs from seen, or after timeoutMs (0 = never).
+extern "C" int uke_screen_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *now) {
+    if (!gScreenLock) return -1;
+    int interrupted = 0;
+    uint64_t deadline = 0;
+    if (timeoutMs) clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+    IOLockLock(gScreenLock);
+    while (screenWord() == seen) {
+        const int rc = timeoutMs ? IOLockSleepDeadline(gScreenLock, &gScreenSeq, deadline, THREAD_ABORTSAFE)
+                                 : IOLockSleep(gScreenLock, &gScreenSeq, THREAD_ABORTSAFE);
+        if (rc == THREAD_TIMED_OUT) break;
+        if (rc != THREAD_AWAKENED) {interrupted = 1; break;}
+    }
+    *now = screenWord();
+    IOLockUnlock(gScreenLock);
+    return interrupted;
+}
+
 extern "C" void uke_sleep_cancel_power_button(void) {
+    if (screenOff() && !__atomic_load_n(&gSleepActive, __ATOMIC_ACQUIRE)) {
+        setScreenOff(false);
+        if (uke_backlight_power_unblank) uke_backlight_power_unblank();
+        if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "Uke power key");
+        IOLog("UKE SCREEN: on by the power key\n");
+        return;
+    }
     __atomic_store_n(&gPowerSleepRequested, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gPowerCancelWake, true, __ATOMIC_RELEASE);
     if (uke_backlight_power_unblank) uke_backlight_power_unblank();
@@ -302,6 +370,12 @@ extern "C" void uke_sleep_cancel_power_button(void) {
 extern "C" void uke_sleep_request_power_button(void) {
     if (!uke_platform_sleep_ready()) return;
     if (__atomic_load_n(&gSleepActive, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&gScreenMode, __ATOMIC_ACQUIRE)) {
+        if (!setScreenOff(true)) return;
+        if (uke_backlight_power_blank) uke_backlight_power_blank();
+        IOLog("UKE SCREEN: off by the power key\n");
+        return;
+    }
     if (__atomic_exchange_n(&gPowerSleepRequested, true, __ATOMIC_ACQ_REL)) return;
     __atomic_store_n(&gPowerCancelWake, false, __ATOMIC_RELEASE);
     if (uke_backlight_power_blank) uke_backlight_power_blank();
@@ -322,6 +396,7 @@ extern "C" void uke_sleep_probe(void) {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("platform-sleep", &enabled, sizeof(enabled)) || enabled != 1 ||
         __atomic_exchange_n(&gStarted, true, __ATOMIC_ACQ_REL)) return;
+    gScreenLock = IOLockAlloc();
     gWakeIntid = uke_buttons_sleep_intid();
     thread_t thread;
     const kern_return_t result = kernel_thread_start(install, nullptr, &thread);
