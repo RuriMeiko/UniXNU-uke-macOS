@@ -1,8 +1,8 @@
 diff --git a/tools/tablet/OPDTouchControl/OPDHidBridge.mm b/tools/tablet/OPDTouchControl/OPDHidBridge.mm
-index 3ae3d84..beef628 100644
+index 3ae3d84..6f4e728 100644
 --- a/tools/tablet/OPDTouchControl/OPDHidBridge.mm
 +++ b/tools/tablet/OPDTouchControl/OPDHidBridge.mm
-@@ -4,6 +4,7 @@
+@@ -4,11 +4,13 @@
  // Shares Opd2515TouchGesture.h directly with the kernel driver (Opd2515TouchHid.cpp).
  
  #import "OPDHidBridge.h"
@@ -10,7 +10,13 @@ index 3ae3d84..beef628 100644
  #import <AppKit/AppKit.h>
  #import <CoreGraphics/CoreGraphics.h>
  #import <IOKit/IOKitLib.h>
-@@ -454,6 +455,62 @@ static NSString *const kControlStatePath    = @"/tmp/opd2515_control_state.json"
+ #import <IOKit/IOMessage.h>
+ #import <IOKit/hid/IOHIDManager.h>
++#import <IOKit/hidsystem/IOHIDLib.h>
+ #import <CoreFoundation/CoreFoundation.h>
+ #import <objc/message.h>
+ 
+@@ -454,6 +456,62 @@ static NSString *const kControlStatePath    = @"/tmp/opd2515_control_state.json"
  static NSString *const kNotifControlAction  = @"org.unixnu.opdtouch.ControlAction";
  static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
  
@@ -73,7 +79,7 @@ index 3ae3d84..beef628 100644
  @implementation OPDTouchBridge {
      IOHIDManagerRef       _hidMgr;
      IOHIDManagerRef       _touchMgr;
-@@ -531,6 +588,12 @@ static BOOL isSelfVirtualKeyboard(IOHIDDeviceRef dev) {
+@@ -531,6 +589,12 @@ static BOOL isSelfVirtualKeyboard(IOHIDDeviceRef dev) {
      if (vid == 0x0627 && pid == 0x0001) return YES;
      // Exclude OPPO Pencil 3 BLE HOGP descriptor (F21 double-tap button, not a typing keyboard).
      if (vid == 0x00d2 && pid == 0x0580) return YES;
@@ -86,7 +92,7 @@ index 3ae3d84..beef628 100644
      CFTypeRef prodRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
      if (prodRef && CFGetTypeID(prodRef) == CFStringGetTypeID()) {
          if (CFStringCompare((CFStringRef)prodRef, CFSTR("OPD2515 Virtual Keyboard"), 0) == kCFCompareEqualTo) {
-@@ -1041,10 +1104,20 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
+@@ -1041,10 +1105,20 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
          postNotificationName:notificationName object:obj userInfo:nil deliverImmediately:YES];
  }
  
@@ -107,7 +113,7 @@ index 3ae3d84..beef628 100644
      if (reportID != 1u || !report || length < (CFIndex)opd2515_touch::kTouchReportLen) return;
      OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
      [self handleRawTouchReport:report length:(size_t)length];
-@@ -1053,6 +1126,34 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
+@@ -1053,6 +1127,34 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
  // -----------------------------------------------------------------------------
  // IOKit HID Feature Report (0x27c6:0x9969 Vendor 0xFF00) & Interest Notification
  // -----------------------------------------------------------------------------
@@ -142,7 +148,37 @@ index 3ae3d84..beef628 100644
  - (void)handleRawTouchReport:(const uint8_t *)report length:(size_t)length {
      (void)length;
      auto frame = self.onDirectTouchFrame;
-@@ -1115,10 +1216,21 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
+@@ -1108,6 +1210,29 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
+     }
+ }
+ 
++// Pad 7: the touch device shares a keyboard's HID device, so reading it needs Input Monitoring as well as Accessibility.
++// Let macOS ask for both, and open the reader as soon as the user has allowed it.
++- (void)ukeAskForPermissions:(IOReturn)touchOpen {
++    if (!AXIsProcessTrusted()) {
++        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES});
++    }
++    if (touchOpen == kIOReturnSuccess) return;
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++        const bool granted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
++        NSLog(@"[OPDTouchControl] input monitoring request granted=%d", granted);
++    });
++    __weak OPDTouchBridge *weakSelf = self;
++    [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:YES block:^(NSTimer *timer) {
++        OPDTouchBridge *me = weakSelf;
++        if (!me || !me->_touchMgr) { [timer invalidate]; return; }
++        IOHIDManagerClose(me->_touchMgr, kIOHIDOptionsTypeNone);
++        if (IOHIDManagerOpen(me->_touchMgr, kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
++            NSLog(@"[OPDTouchControl] touch screen reader opened after permission");
++            [timer invalidate];
++        }
++    }];
++}
++
+ - (void)setupIOKitBridge {
+     _touchMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+     if (_touchMgr) {
+@@ -1115,10 +1240,22 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
              @(kIOHIDVendorIDKey):  @(0x27c6),
              @(kIOHIDProductIDKey): @(0x9966),
          };
@@ -163,10 +199,11 @@ index 3ae3d84..beef628 100644
 -        IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
 +        const IOReturn touchOpen = IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
 +        NSLog(@"[OPDTouchControl] touch screen reader open=0x%08x", touchOpen);
++        if (geteuid() >= 500 && isSessionOnConsole()) [self ukeAskForPermissions:touchOpen];
      }
      _hidMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
      if (_hidMgr) {
-@@ -1394,8 +1506,8 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
+@@ -1394,8 +1531,8 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
  // -----------------------------------------------------------------------------
  - (BOOL)sendKbdInjectPacket:(const uint8_t[opd2515_kbd::kKbdInjectReportLen])pkt {
      if (!_ctrlDev) {
