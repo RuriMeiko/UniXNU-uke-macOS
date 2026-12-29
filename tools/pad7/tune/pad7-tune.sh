@@ -27,6 +27,13 @@ com.apple.ReportCrash.Root
 com.apple.SubmitDiagInfo
 com.apple.analyticsd
 "
+LEAN_USER_AGENTS="
+com.apple.photoanalysisd
+com.apple.mediaanalysisd
+com.apple.duetexpertd
+com.apple.suggestd
+com.apple.siriknowledged
+"
 
 run() {
   if [ "$DRY_RUN" = "1" ]; then
@@ -127,8 +134,15 @@ cmd_profile() {
   fi
 }
 
+console_uid() {
+  if [ "$DRY_RUN" = "1" ]; then echo 501; return 0; fi
+  stat -f %u /dev/console 2>/dev/null || echo 0
+}
+
 cmd_lean_8gb() {
   act="${1:-status}"
+  deep=0
+  if [ "${2:-}" = "--deep" ]; then deep=1; fi
   case "$act" in
     apply)
       require_root
@@ -137,6 +151,15 @@ cmd_lean_8gb() {
         run launchctl disable "system/$d"
         run launchctl bootout "system/$d" || true
       done
+      if [ "$deep" = "1" ]; then
+        u_uid=$(console_uid)
+        if [ "$u_uid" -ge 500 ] 2>/dev/null; then
+          for a in $LEAN_USER_AGENTS; do
+            run launchctl disable "gui/$u_uid/$a"
+            run launchctl bootout "gui/$u_uid/$a" || true
+          done
+        fi
+      fi
       # Keep Spotlight from burning CPU indexing non-user system paths if mdutil exists
       run mdutil -i off /Volumes/AppCryptex || true
       if [ "$DRY_RUN" = "0" ]; then
@@ -152,6 +175,12 @@ cmd_lean_8gb() {
       for d in $LEAN_DAEMONS; do
         run launchctl enable "system/$d"
       done
+      u_uid=$(console_uid)
+      if [ "$u_uid" -ge 500 ] 2>/dev/null; then
+        for a in $LEAN_USER_AGENTS; do
+          run launchctl enable "gui/$u_uid/$a"
+        done
+      fi
       if [ "$DRY_RUN" = "0" ]; then
         rm -f "$STATE_DIR/lean-8gb.applied"
       else

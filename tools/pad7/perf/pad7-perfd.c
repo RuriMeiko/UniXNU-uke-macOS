@@ -4,11 +4,11 @@
 //
 // Build on macOS:
 //   clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -o pad7-perfd pad7-perfd.c \
-//     -framework CoreFoundation -framework IOKit -framework CoreGraphics
+//     -framework CoreFoundation -framework IOKit
 #include "pad7_perf_policy.h"
 
 #include <CoreFoundation/CoreFoundation.h>
-#include <CoreGraphics/CoreGraphics.h>
+#include <IOKit/IOKitLib.h>
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
 #include <errno.h>
@@ -61,6 +61,24 @@ static void readPower(bool *onBattery, int32_t *battPct) {
     }
     if (list) CFRelease(list);
     CFRelease(info);
+}
+
+// Pure IOKit HID idle time (nanoseconds -> seconds): works reliably in a root LaunchDaemon
+// without connecting to WindowServer/CoreGraphics.
+static uint32_t readHidIdleSeconds(void) {
+    io_registry_entry_t hid = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"));
+    if (!hid) return 0u;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(hid, CFSTR("HIDIdleTime"), kCFAllocatorDefault, 0);
+    IOObjectRelease(hid);
+    if (!prop) return 0u;
+    uint64_t ns = 0;
+    if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+        CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &ns);
+    } else if (CFGetTypeID(prop) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)prop) >= (CFIndex)sizeof(ns)) {
+        CFDataGetBytes((CFDataRef)prop, CFRangeMake(0, sizeof(ns)), (UInt8 *)&ns);
+    }
+    CFRelease(prop);
+    return (uint32_t)(ns / 1000000000ull);
 }
 
 static Pad7PerfMode readModeFile(void) {
@@ -124,8 +142,7 @@ int main(int argc, char **argv) {
         if (readIntSysctl("kern.unixnu_screen_off", &screenOff) == 0) in.screen_off = screenOff != 0;
         readPower(&in.on_battery, &in.batt_pct);
 
-        const double idle = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
-        in.idle_sec = idle > 0.0 ? (uint32_t)idle : 0u;
+        in.idle_sec = readHidIdleSeconds();
 
         const Pad7PerfTarget target = pad7_perf_step(&st, &in);
         if (!dryRun) {

@@ -196,6 +196,9 @@ static int readSysctlInt(const char *name, int fallback) {
             if ([j[@"batt_pct"] respondsToSelector:@selector(integerValue)]) batt = [j[@"batt_pct"] integerValue];
         }
     } else {
+        NSString *panel = readSysctlString("kern.unixnu_panel");
+        if (panel && [panel rangeOfString:@"line=477"].location != NSNotFound) hz = 144;
+        else if (panel && [panel rangeOfString:@"line=572"].location != NSNotFound) hz = 120;
         NSString *dcvs = readSysctlString("kern.unixnu_gpu_dcvs");
         NSRange r = dcvs ? [dcvs rangeOfString:@"temp="] : NSMakeRange(NSNotFound, 0);
         if (r.location != NSNotFound) {

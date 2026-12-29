@@ -24,6 +24,9 @@ int main(void) {
     CHECK(temp == INT32_MIN && busy == 0 && mhz == 315);
 
     CHECK(!pad7_parse_gpu_dcvs("", &temp, &busy, &mhz));
+    CHECK(pad7_parse_panel_hz("line=477 state=0 last=0 clk=600000kHz") == 144);
+    CHECK(pad7_parse_panel_hz("line=572 state=0 last=0 clk=514000kHz") == 120);
+    CHECK(pad7_parse_panel_hz("line=999 state=2") == 0);
     CHECK(pad7_parse_mode("cool\n") == PAD7_MODE_COOL);
     CHECK(pad7_parse_mode("balanced") == PAD7_MODE_BALANCED);
     CHECK(pad7_parse_mode("max") == PAD7_MODE_MAX);

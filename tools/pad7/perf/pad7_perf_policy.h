@@ -108,6 +108,19 @@ static inline bool pad7_parse_gpu_dcvs(const char *s, int32_t *temp_dC, int32_t 
     return any;
 }
 
+// Parses live panel refresh rate from kern.unixnu_panel ("line=477 ..." -> 144, "line=572 ..." -> 120).
+static inline int32_t pad7_parse_panel_hz(const char *panel_str) {
+    if (!panel_str) return 0;
+    const char *p = strstr(panel_str, "line=");
+    if (!p) return 0;
+    char *end = NULL;
+    long line = strtol(p + 5, &end, 10);
+    if (!end || end == p + 5) return 0;
+    if (line == 477) return 144;
+    if (line == 572) return 120;
+    return 0;
+}
+
 static inline Pad7PerfMode pad7_parse_mode(const char *text) {
     if (!text) return PAD7_MODE_AUTO;
     if (strncmp(text, "cool", 4) == 0) return PAD7_MODE_COOL;

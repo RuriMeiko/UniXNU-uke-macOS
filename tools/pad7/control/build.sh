@@ -27,12 +27,12 @@ codesign --force --sign - --identifier org.unixnu.Pad7Control "$APP"
 
 clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra \
   -o "$OUT/bin/pad7-perfd" "$PAD7/perf/pad7-perfd.c" \
-  -framework CoreFoundation -framework IOKit -framework CoreGraphics
+  -framework CoreFoundation -framework IOKit
 codesign --force --sign - --identifier org.unixnu.pad7-perfd "$OUT/bin/pad7-perfd"
 
 clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -fobjc-arc \
   -o "$OUT/bin/pad7-set-icc" "$PAD7/color/pad7-set-icc.m" \
-  -framework Foundation -framework ApplicationServices -framework CoreGraphics
+  -framework Foundation -framework ApplicationServices -framework ColorSync -framework CoreGraphics
 codesign --force --sign - --identifier org.unixnu.pad7-set-icc "$OUT/bin/pad7-set-icc"
 
 echo "Built Pad7Control.app, pad7-perfd, pad7-set-icc in $OUT"

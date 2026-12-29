@@ -21,14 +21,16 @@ sh "$S" --dry-run profile max | grep -q "kern.unixnu_panel_hz=144"
 sh "$S" --dry-run profile cool | grep -q "kern.unixnu_panel_hz=120"
 checks=$((checks + 2))
 
-# Verify lean-8gb apply and revert are symmetric
-out_apply=$(sh "$S" --dry-run lean-8gb apply)
+# Verify lean-8gb apply (--deep) and revert are symmetric
+out_apply=$(sh "$S" --dry-run lean-8gb apply --deep)
 out_revert=$(sh "$S" --dry-run lean-8gb revert)
 printf '%s\n' "$out_apply" | grep -q "tailspin disable"
 printf '%s\n' "$out_revert" | grep -q "tailspin enable"
 printf '%s\n' "$out_apply" | grep -q "launchctl disable system/com.apple.netbiosd"
 printf '%s\n' "$out_revert" | grep -q "launchctl enable system/com.apple.netbiosd"
-checks=$((checks + 4))
+printf '%s\n' "$out_apply" | grep -q "com.apple.photoanalysisd"
+printf '%s\n' "$out_revert" | grep -q "com.apple.photoanalysisd"
+checks=$((checks + 6))
 
 # Verify wallpaper static/dynamic
 sh "$S" --dry-run wallpaper static | grep -q "AerialsPaused -bool true"
