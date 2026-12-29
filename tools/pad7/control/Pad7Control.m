@@ -9,7 +9,6 @@
 #include <sys/sysctl.h>
 
 static NSString *const kPerfStatePath = @"/tmp/pad7_perf_state.json";
-static NSString *const kModeFilePath  = @"/var/db/pad7-tune/perf-mode";
 static NSString *const kTuneToolPath  = @"/usr/local/bin/pad7-tune.sh";
 static NSString *const kIccToolPath   = @"/usr/local/bin/pad7-set-icc";
 
@@ -94,33 +93,46 @@ static int readSysctlInt(const char *name, int fallback) {
     return item;
 }
 
-- (void)runShell:(NSString *)cmd asAdmin:(BOOL)admin {
+- (void)runTuneArgs:(NSArray<NSString *> *)args {
+    // Fast-path: try passwordless sudo -n /usr/local/bin/pad7-tune.sh (installed by control/install.sh).
+    // Fallback: osascript admin prompt if sudoers entry is absent.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSTask *task = [[NSTask alloc] init];
-        if (admin) {
-            NSString *escaped = [cmd stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
-            escaped = [escaped stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
-            NSString *script = [NSString stringWithFormat:@"do shell script \"%@\" with administrator privileges", escaped];
-            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
-            task.arguments = @[@"-e", script];
-        } else {
-            task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
-            task.arguments = @[@"-c", cmd];
-        }
+        NSTask *fast = [[NSTask alloc] init];
+        fast.executableURL = [NSURL fileURLWithPath:@"/usr/bin/sudo"];
+        fast.arguments = [@[@"-n", kTuneToolPath] arrayByAddingObjectsFromArray:args];
         NSError *err = nil;
-        [task launchAndReturnError:&err];
-        [task waitUntilExit];
+        BOOL ok = NO;
+        if ([fast launchAndReturnError:&err]) {
+            [fast waitUntilExit];
+            ok = (fast.terminationStatus == 0);
+        }
+        if (!ok) {
+            NSMutableString *cmd = [NSMutableString stringWithFormat:@"'%@'", kTuneToolPath];
+            for (NSString *a in args) [cmd appendFormat:@" '%@'", a];
+            NSString *escaped = [[cmd stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
+                                      stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+            NSString *script = [NSString stringWithFormat:@"do shell script \"%@\" with administrator privileges", escaped];
+            NSTask *ask = [[NSTask alloc] init];
+            ask.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+            ask.arguments = @[@"-e", script];
+            if ([ask launchAndReturnError:&err]) [ask waitUntilExit];
+        }
         dispatch_async(dispatch_get_main_queue(), ^{ [self refreshTelemetry]; });
     });
 }
 
-- (void)applyMode:(NSString *)mode {
-    NSString *cmd = [NSString stringWithFormat:
-        @"mkdir -p /var/db/pad7-tune && printf '%@\\n' > '%@' && ([ -x '%@' ] && '%@' profile '%@' || true)",
-        mode, kModeFilePath, kTuneToolPath, kTuneToolPath,
-        [mode isEqualToString:@"auto"] ? @"balanced" : mode];
-    [self runShell:cmd asAdmin:YES];
+- (void)runShell:(NSString *)cmd {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTask *task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+        task.arguments = @[@"-c", cmd];
+        NSError *err = nil;
+        if ([task launchAndReturnError:&err]) [task waitUntilExit];
+        dispatch_async(dispatch_get_main_queue(), ^{ [self refreshTelemetry]; });
+    });
 }
+
+- (void)applyMode:(NSString *)mode { [self runTuneArgs:@[@"mode", mode]]; }
 
 - (void)setModeAuto:(id)sender     { (void)sender; [self applyMode:@"auto"]; }
 - (void)setModeCool:(id)sender     { (void)sender; [self applyMode:@"cool"]; }
@@ -129,25 +141,25 @@ static int readSysctlInt(const char *name, int fallback) {
 
 - (void)setColorTianma:(id)sender {
     (void)sender;
-    [self runShell:[NSString stringWithFormat:@"'%@' set '/Library/ColorSync/Profiles/XiaomiPad7-Tianma-0a.icc'", kIccToolPath] asAdmin:NO];
+    [self runShell:[NSString stringWithFormat:@"'%@' set '/Library/ColorSync/Profiles/XiaomiPad7-Tianma-0a.icc'", kIccToolPath]];
 }
 - (void)setColorP3:(id)sender {
     (void)sender;
-    [self runShell:[NSString stringWithFormat:@"'%@' set '/System/Library/ColorSync/Profiles/Display P3.icc'", kIccToolPath] asAdmin:NO];
+    [self runShell:[NSString stringWithFormat:@"'%@' set '/System/Library/ColorSync/Profiles/Display P3.icc'", kIccToolPath]];
 }
-- (void)setCctWarm:(id)sender    { (void)sender; [self runShell:@"sysctl -w kern.unixnu_dpu9_cct=5000" asAdmin:YES]; }
-- (void)setCctNeutral:(id)sender { (void)sender; [self runShell:@"sysctl -w kern.unixnu_dpu9_cct=0" asAdmin:YES]; }
+- (void)setCctWarm:(id)sender    { (void)sender; [self runTuneArgs:@[@"cct", @"5000"]]; }
+- (void)setCctNeutral:(id)sender { (void)sender; [self runTuneArgs:@[@"cct", @"0"]]; }
 
-- (void)pauseWallpaper:(id)sender  { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' wallpaper static", kTuneToolPath] asAdmin:NO]; }
-- (void)resumeWallpaper:(id)sender { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' wallpaper dynamic", kTuneToolPath] asAdmin:NO]; }
-- (void)applyLean8GB:(id)sender    { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' lean-8gb apply", kTuneToolPath] asAdmin:YES]; }
+- (void)pauseWallpaper:(id)sender  { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' wallpaper static", kTuneToolPath]]; }
+- (void)resumeWallpaper:(id)sender { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' wallpaper dynamic", kTuneToolPath]]; }
+- (void)applyLean8GB:(id)sender    { (void)sender; [self runTuneArgs:@[@"lean-8gb", @"apply"]]; }
 
 - (void)lockAndBlank:(id)sender {
     (void)sender;
     void *login = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_NOW);
     int (*lockFn)(void) = login ? (int (*)(void))dlsym(login, "SACLockScreenImmediate") : NULL;
     if (lockFn) lockFn();
-    [self runShell:@"/usr/bin/pmset displaysleepnow" asAdmin:NO];
+    [self runShell:@"/usr/bin/pmset displaysleepnow"];
 }
 
 - (void)rebootFastboot:(id)sender {
@@ -159,7 +171,7 @@ static int readSysctlInt(const char *name, int fallback) {
     [alert addButtonWithTitle:@"Hủy"];
     alert.alertStyle = NSAlertStyleWarning;
     if ([alert runModal] == NSAlertFirstButtonReturn) {
-        [self runShell:@"sysctl -w kern.unixnu_next_boot=1 && shutdown -r now" asAdmin:YES];
+        [self runTuneArgs:@[@"fastboot", @"--reboot"]];
     }
 }
 

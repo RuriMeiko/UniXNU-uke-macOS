@@ -32,8 +32,18 @@ checks=$((checks + 4))
 
 # Verify wallpaper static/dynamic
 sh "$S" --dry-run wallpaper static | grep -q "AerialsPaused -bool true"
+sh "$S" --dry-run wallpaper static /tmp/test.png | grep -q "set static desktop picture to /tmp/test.png"
 sh "$S" --dry-run wallpaper dynamic | grep -q "defaults delete com.apple.wallpaper AerialsPaused"
-checks=$((checks + 2))
+checks=$((checks + 3))
+
+# Verify mode and cct subcommands
+sh "$S" --dry-run mode auto | grep -q "write perf-mode=auto"
+sh "$S" --dry-run mode max | grep -q "kern.unixnu_panel_hz=144"
+sh "$S" --dry-run cct 5000 | grep -q "kern.unixnu_dpu9_cct=5000"
+sh "$S" --dry-run cct 0 | grep -q "kern.unixnu_dpu9_cct=0"
+rc=0; sh "$S" --dry-run cct 1000 >/dev/null 2>&1 || rc=$?
+[ "$rc" = "2" ]
+checks=$((checks + 5))
 
 # Verify fastboot arms without rebooting unless --reboot is passed
 out_fb=$(sh "$S" --dry-run fastboot)

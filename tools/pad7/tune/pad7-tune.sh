@@ -3,9 +3,11 @@
 # pad7-tune.sh: Reversible 8 GB RAM, thermal/smoothness profile, and live sysctl tool for Xiaomi Pad 7 (SM7675 / macOS 27).
 # Usage:
 #   pad7-tune.sh [--dry-run] status
+#   pad7-tune.sh [--dry-run] mode <auto|cool|balanced|max>
 #   pad7-tune.sh [--dry-run] profile <cool|balanced|max>
+#   pad7-tune.sh [--dry-run] cct <0|3000..8000>
 #   pad7-tune.sh [--dry-run] lean-8gb <apply|revert|status>
-#   pad7-tune.sh [--dry-run] wallpaper <static|dynamic>
+#   pad7-tune.sh [--dry-run] wallpaper <static [image-path]|dynamic>
 #   pad7-tune.sh [--dry-run] fastboot [--reboot]
 set -eu
 
@@ -178,12 +180,50 @@ cmd_lean_8gb() {
   esac
 }
 
+cmd_mode() {
+  mode="${1:-}"
+  case "$mode" in
+    auto|cool|balanced|max) ;;
+    *) echo "Usage: pad7-tune.sh mode <auto|cool|balanced|max>" >&2; exit 2 ;;
+  esac
+  require_root
+  if [ "$DRY_RUN" = "0" ]; then
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$mode" > "$STATE_DIR/perf-mode"
+    chmod 644 "$STATE_DIR/perf-mode"
+  else
+    printf '[dry-run] write perf-mode=%s to %s/perf-mode\n' "$mode" "$STATE_DIR"
+  fi
+  if [ "$mode" = "auto" ]; then
+    cmd_profile balanced
+  else
+    cmd_profile "$mode"
+  fi
+}
+
+cmd_cct() {
+  k="${1:-}"
+  case "$k" in ''|*[!0-9]*) echo "Usage: pad7-tune.sh cct <0|3000..8000>" >&2; exit 2 ;; esac
+  if [ "$k" -ne 0 ] && { [ "$k" -lt 3000 ] || [ "$k" -gt 8000 ]; }; then
+    echo "pad7-tune: cct must be 0 (bypass) or 3000..8000 K" >&2
+    exit 2
+  fi
+  require_root
+  set_sysctl kern.unixnu_dpu9_cct "$k"
+}
+
 cmd_wallpaper() {
   mode="${1:-}"
   case "$mode" in
     static)
-      # Stop aerial live wallpaper playback (saves ~4-5 CPU cores when HW video decode is off)
+      img="${2:-/System/Library/Desktop Pictures/Solid Colors/Black.png}"
+      # Pause aerials AND optionally switch desktop picture to a real static image (0% WallpaperVideoExtension CPU).
       run defaults write com.apple.wallpaper AerialsPaused -bool true
+      if [ "$DRY_RUN" = "1" ]; then
+        printf '[dry-run] osascript set static desktop picture to %s\n' "$img"
+      elif [ -f "$img" ]; then
+        osascript -e "tell application \"System Events\" to tell every desktop to set picture to POSIX file \"$img\"" 2>/dev/null || true
+      fi
       run killall WallpaperVideoExtension || true
       ;;
     dynamic)
@@ -191,7 +231,7 @@ cmd_wallpaper() {
       run killall WallpaperAgent || true
       ;;
     *)
-      echo "Usage: pad7-tune.sh wallpaper <static|dynamic>" >&2
+      echo "Usage: pad7-tune.sh wallpaper <static [image-path]|dynamic>" >&2
       exit 2
       ;;
   esac
@@ -213,16 +253,18 @@ cmd="${1:-status}"
 if [ $# -gt 0 ]; then shift; fi
 case "$cmd" in
   status)    cmd_status "$@" ;;
+  mode)      cmd_mode "$@" ;;
   profile)   cmd_profile "$@" ;;
+  cct)       cmd_cct "$@" ;;
   lean-8gb)  cmd_lean_8gb "$@" ;;
   wallpaper) cmd_wallpaper "$@" ;;
   fastboot)  cmd_fastboot "$@" ;;
   -h|--help|help)
-    sed -n '3,10p' "$0"
+    sed -n '3,12p' "$0"
     ;;
   *)
     echo "Unknown command: $cmd" >&2
-    sed -n '3,10p' "$0" >&2
+    sed -n '3,12p' "$0" >&2
     exit 2
     ;;
 esac
