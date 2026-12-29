@@ -283,3 +283,4 @@ zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 ../exp-16k/uke-sm7675-leave-for-prime.patch
 ../exp-16k/uke-sm7675-flexible-prime.patch
 ../exp-16k/uke-sm7675-pipeline-cores.patch
+../exp-16k/uke-sm7675-place-default.patch

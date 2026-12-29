@@ -1,0 +1,12 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -195,7 +195,7 @@
+ #define UKE_MID_CPUS    0x78ULL
+ #define UKE_SLOW_CPUS   0x07ULL
+ #define UKE_FAST_CPUS   0xf8ULL
+-unsigned int uke_sched_place = UKE_PLACE_LEAVE | UKE_PLACE_LOW | UKE_PLACE_X4;
++unsigned int uke_sched_place = UKE_PLACE_LEAVE | UKE_PLACE_LOW | UKE_PLACE_X4 | UKE_PLACE_HELP | UKE_PLACE_PULL;
+ unsigned int uke_sched_left = 0;
+ unsigned int uke_sched_low = 0;
+ unsigned int uke_sched_prime = 0;
