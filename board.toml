@@ -518,6 +518,7 @@ roots = [
   "com.apple.iokit.IOUSBDeviceFamily",
   "com.apple.driver.AppleUSBXDCI",
   "com.apple.driver.AppleUSBDeviceMux",
+  "com.apple.driver.AppleUSBDeviceNCM",
   "com.apple.iokit.IOUSBHostFamily",
   "com.apple.driver.usb.AppleUSBXHCI",
   "com.apple.driver.usb.AppleUSBHub",
