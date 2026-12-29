@@ -11,7 +11,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # o82 is this panel (DT msm_drm.dsi_display0=qcom,mdss_dsi_o82_…); the CSOT/TM variants come from the stock ODM image
 # (new-port/out/dna/odm/firmware). The TM alternative novatek_nt36532_o82_fw_tm.bin sits next to it.
-DEFAULT = ROOT / '.cache/firmware/novatek/novatek_nt36532_o82_fw_csot.bin'
+# This tablet has the Tianma panel (qcom,mdss_dsi_o82_36_02_0a): with the CSOT image the controller never answers.
+DEFAULT = ROOT / '.cache/firmware/novatek/novatek_nt36532_o82_fw_tm.bin'
 OUT = ROOT / 'build/native-touch'
 
 

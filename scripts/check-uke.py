@@ -28,6 +28,11 @@ if __name__ == '__main__':
         values = cells('/reserved-memory/' + node, 'reg')
         if not values or node == 'ramoops_region':
             continue
+        # A disabled node reserves nothing: the Wi-Fi-only tablet has no modem behind mpss_region.
+        status = subprocess.run(['fdtget', '-t', 's', str(DTB), '/reserved-memory/' + node, 'status'],
+                                capture_output=True, text=True)
+        if status.returncode == 0 and status.stdout.strip() == 'disabled':
+            continue
         # Static reservations are the no-map nodes. splash_region is a fixed
         # display carveout even though it is not no-map; ramoops and the CMA
         # pools are post-boot consumers of memory UEFI owns during boot.
@@ -101,6 +106,7 @@ if __name__ == '__main__':
               'stock_regions_checked': stock_count,
               'static_errors': errors, 'missing_vendor_inputs': missing,
               'runtime_ram_verified': False, 'hardware_boot_demonstrated': False}
+    Path('build/uke').mkdir(parents=True, exist_ok=True)
     Path('build/uke/check.json').write_text(json.dumps(result, indent=2) + '\n')
     print(f'{len(reservations)} DTS reservations checked against {len(rows)} descriptors')
     print(f'{len(errors)} static errors; {len(missing)} vendor inputs still missing; hardware unverified')
