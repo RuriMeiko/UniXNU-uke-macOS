@@ -1,29 +1,34 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // uke-screend: the tablet's screen the way a phone does it.
-//   1. A short press of the power key turns the screen off at once (kernel, UkeSleep.cpp); this daemon then puts macOS's display to
-//      sleep, which also locks the session. Wi-Fi stays up, so messages still arrive.
+//   1. A short press of the power key turns the backlight off at once (kernel, UkeSleep.cpp); this daemon then locks the session and
+//      puts macOS's display to sleep. Wi-Fi stays up, so messages still arrive. On this macOS powerd owns the display, not
+//      IODisplayWrangler: its state is read with CGDisplayIsAsleep, and the user-activity notice says when to look.
 //   2. With -d, after a while in the dark on battery and with nothing holding the system awake, the whole system sleeps. Wi-Fi is off
 //      then. With -m it wakes by itself every so often, still dark, so that mail and messages come in, and sleeps again.
 //
 //   uke-screend [-d seconds] [-m seconds] [-w seconds] [-n]
 //     -d  system sleep after this long in the dark (0 = never, the default)      -m  wake again after this long asleep (0 = never)
 //     -w  how long such a wake lasts (45)                                        -n  only say when the system would sleep
+// Build: clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -o uke-screend uke-screend.c -framework IOKit -framework CoreFoundation -framework CoreGraphics
 // The idea of waiting in the kernel instead of polling, and the check of power assertions, follow opd-sleepd of the OPPO Pad Mini port.
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
-#include <IOKit/IOMessage.h>
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <libproc.h>
-#include <mach/mach_error.h>
+#include <notify.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -58,19 +63,55 @@ static int screenWait(uint32_t seen, uint32_t ms, uint32_t *now) {
     return sysctlbyname("kern.unixnu_screen_wait", now, &len, ask, sizeof ask);
 }
 
-static void displaySleep(void) {
-    io_service_t w = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IODisplayWrangler"));
-    if (!w) { say("no display service", ""); return; }
-    const kern_return_t rc = IORegistryEntrySetCFProperty(w, CFSTR("IORequestIdle"), kCFBooleanTrue);
-    if (rc != KERN_SUCCESS) say("the display would not sleep", mach_error_string(rc));
-    IOObjectRelease(w);
+static int run(char *const argv[]) {
+    pid_t pid;
+    int status = -1;
+    if (posix_spawn(&pid, argv[0], NULL, NULL, argv, environ) != 0) return -1;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return status;
 }
 
-// macOS turned its display off (idle) or on (activity) by itself: the kernel's state follows.
-static void displayChanged(void *context, io_service_t service, natural_t type, void *argument) {
-    (void)context; (void)service; (void)argument;
-    if (type == kIOMessageDeviceWillPowerOff) { setInt("kern.unixnu_screen_off", 1); say("display off", ""); }
-    else if (type == kIOMessageDeviceHasPoweredOn) { setInt("kern.unixnu_screen_off", 0); say("display on", ""); }
+// Locks the session of whoever is at the screen; must run inside that session (uke-screend -L, below).
+static int lockHere(void) {
+    void *login = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_NOW);
+    int (*lock)(void) = login ? (int (*)(void))dlsym(login, "SACLockScreenImmediate") : NULL;
+    return lock ? lock() : 1;
+}
+
+static char gSelf[PROC_PIDPATHINFO_MAXSIZE];
+static void lockAndSleep(void) {
+    struct stat st;
+    if (stat("/dev/console", &st) == 0 && st.st_uid != 0) {   // 0: nobody is logged in
+        char uid[16], user[20];
+        snprintf(uid, sizeof uid, "%u", st.st_uid);
+        snprintf(user, sizeof user, "#%u", st.st_uid);
+        char *argv[] = {"/bin/launchctl", "asuser", uid, "/usr/bin/sudo", "-u", user, gSelf, "-L", NULL};
+        if (run(argv) != 0) say("the session would not lock", "");
+    }
+    char *argv[] = {"/usr/bin/pmset", "displaysleepnow", NULL};
+    if (run(argv) != 0) say("the display would not sleep", "");
+}
+
+static int displayAsleep(void) { return CGDisplayIsAsleep(CGMainDisplayID()) != 0; }
+
+// macOS turned its display off (idle) or on (activity) by itself: the kernel's state follows. Runs on one serial queue. Only a user who
+// went idle can lose the display, so it looks again every two seconds then (a film may keep it lit), and never otherwise.
+static int gActivity;
+static dispatch_queue_t gQueue;
+static void follow(void) {
+    static int waiting;
+    uint64_t active = 1;
+    notify_get_state(gActivity, &active);
+    const int asleep = displayAsleep();
+    int off = 0;
+    size_t len = sizeof off;
+    if (sysctlbyname("kern.unixnu_screen_off", &off, &len, NULL, 0) != 0) return;
+    if (asleep && !off) { setInt("kern.unixnu_screen_off", 1); say("off", "macOS, idle"); }
+    else if (!asleep && off && active) { setInt("kern.unixnu_screen_off", 0); say("on", "macOS, activity"); }
+    if (!active && !asleep && !waiting) {
+        waiting = 1;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), gQueue, ^{ waiting = 0; follow(); });
+    }
 }
 
 static int onBattery(void) {
@@ -128,13 +169,6 @@ static int remoteSession(void) {
     return 0;
 }
 
-static int run(char *const argv[]) {
-    pid_t pid;
-    int status = -1;
-    if (posix_spawn(&pid, argv[0], NULL, NULL, argv, environ) != 0) return -1;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    return status;
-}
 // System sleep is off for the whole system (setup.sh) except while this daemon asks for it.
 static void allowSleep(int yes) {
     char *argv[] = {"/usr/bin/pmset", "-a", "disablesleep", yes ? "0" : "1", NULL};
@@ -179,12 +213,23 @@ static void *watch(void *unused) {
         const uint32_t was = state;
         if (!(state & 1u)) {   // lit
             if (screenWait(was, 0, &state) != 0) { if (errno == EINTR) continue; perror("screen_wait"); exit(1); }
-            if (state & 1u) displaySleep();   // by the key, or already asleep: then this changes nothing
+            if ((state & 1u) && !displayAsleep()) {   // the key
+                say("off", "power key");
+                dispatch_sync(gQueue, ^{ lockAndSleep(); });
+            }
             continue;
         }
         for (uint32_t wait = gDeep; state == was;) {
             if (screenWait(was, wait * 1000u, &state) != 0 && errno != EINTR) { perror("screen_wait"); exit(1); }
-            if (state != was) break;
+            if (state != was) {
+                // The kernel already lit the backlight and told the root domain; powerd wants to hear it too.
+                if (displayAsleep()) {
+                    IOPMAssertionID id = 0;
+                    IOPMAssertionDeclareUserActivity(CFSTR("uke-screend: power key"), kIOPMUserActiveLocal, &id);
+                    say("on", "power key");
+                }
+                break;
+            }
             char who[256];
             wait = 30;
             if (!onBattery()) { say("stays awake", "external power"); continue; }
@@ -200,6 +245,8 @@ static void *watch(void *unused) {
 
 int main(int argc, char **argv) {
     int c;
+    if (argc == 2 && strcmp(argv[1], "-L") == 0) return lockHere();
+    if (proc_pidpath(getpid(), gSelf, sizeof gSelf) <= 0) return 1;
     while ((c = getopt(argc, argv, "d:m:w:n")) != -1) {
         if (c == 'd') gDeep = (uint32_t)atoi(optarg);
         else if (c == 'm') gMaintenance = (uint32_t)atoi(optarg);
@@ -213,19 +260,17 @@ int main(int argc, char **argv) {
     if (gMaintenance > 86400) gMaintenance = 86400;
     if (gWindow < 10 || gWindow > 3600) gWindow = 45;
     if (setInt("kern.unixnu_screen_mode", 1) != 0) { perror("kern.unixnu_screen_mode"); sleep(30); return 1; }
-    IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
-    io_service_t w = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IODisplayWrangler"));
-    io_object_t note = IO_OBJECT_NULL;
-    if (!w || IOServiceAddInterestNotification(port, w, kIOGeneralInterest, displayChanged, NULL, &note) != KERN_SUCCESS) {
-        fprintf(stderr, "no notices about the display\n");
+    gQueue = dispatch_queue_create("org.unixnu.uke-screend", DISPATCH_QUEUE_SERIAL);
+    if (notify_register_dispatch("com.apple.system.powermanagement.useractivity2", &gActivity, gQueue, ^(int token) { (void)token; follow(); }) !=
+        NOTIFY_STATUS_OK) {
+        fprintf(stderr, "no notices about user activity\n");
         setInt("kern.unixnu_screen_mode", 0);
         sleep(30);
         return 1;
     }
-    CFRunLoopAddSource(CFRunLoopGetCurrent(), IONotificationPortGetRunLoopSource(port), kCFRunLoopDefaultMode);
+    dispatch_async(gQueue, ^{ follow(); });   // the display may be asleep already
     pthread_t t;
     if (pthread_create(&t, NULL, watch, NULL) != 0) return 1;
     say("started", gDeep ? "screen off, later system sleep" : "screen off only");
-    CFRunLoopRun();
-    return 0;
+    dispatch_main();
 }
