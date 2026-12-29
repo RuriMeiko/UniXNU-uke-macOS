@@ -182,8 +182,9 @@ int main(int argc, char **argv) {
     sync_touch_only();
     CGDisplayRegisterReconfigurationCallback(on_reconfig, NULL);
     CFRunLoopTimerRef t = CFRunLoopTimerCreate(kCFAllocatorDefault,
-                                               CFAbsoluteTimeGetCurrent() + 0.1,
-                                               0.1, 0, 0, on_timer, NULL);
+                                               CFAbsoluteTimeGetCurrent() + 0.25,
+                                               0.25, 0, 0, on_timer, NULL);
+    CFRunLoopTimerSetTolerance(t, 0.05);  /* 4 wake-ups a second, coalesced: the tablet has no fan */
     CFRunLoopAddTimer(CFRunLoopGetCurrent(), t, kCFRunLoopCommonModes);
     CFRunLoopRun();
     return 0;
