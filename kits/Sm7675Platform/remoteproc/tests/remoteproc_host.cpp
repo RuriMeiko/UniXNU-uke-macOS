@@ -81,7 +81,7 @@ static void thread_block(unsigned) {
     const unsigned control = 0xd00 + layout.tcs_stride + layout.control;
     if ((rsc[control / 4] & (1u << 24)) && !stallRsc) {
         const unsigned enabled = rsc[(0xd00 + layout.tcs_stride + layout.cmd_enable) / 4];
-        for (unsigned i = 0; i < 4 && (enabled & (1u << i)); ++i)
+        for (unsigned i = 0; i < 5 && (enabled & (1u << i)); ++i)
             votes.emplace_back(rsc[(0xd00 + layout.tcs_stride + layout.cmd_stride * i + layout.cmd_addr) / 4],
                                rsc[(0xd00 + layout.tcs_stride + layout.cmd_stride * i + layout.cmd_data) / 4]);
         rsc[(0xd00 + layout.irq_status) / 4] |= 2;
@@ -152,7 +152,11 @@ int main(int argc, char **) {
     CHECK(votes.size() == 7);
     CHECK(!sm7675_remote_vote(Sm7675Remote::Wpss, w, 3));
     CHECK(votes.size() == 7);
-    CHECK(sm7675_remote_vote(Sm7675Remote::Adsp, a, 4) == EINVAL);
+    CHECK(sm7675_remote_vote(Sm7675Remote::Adsp, a, 6) == EINVAL);
+    /* the video core's five votes go out in one request */
+    Sm7675RpmhVote five[] = {{0x30020, 1}, {0x30024, 2}, {0x30028, 3}, {0x3002c, 4}, {0x30030, 5}};
+    CHECK(!sm7675_remote_vote(Sm7675Remote::Video, five, 5));
+    CHECK(votes.size() == 12 && votes[11].first == 0x30030 && votes[11].second == 5);
     a[1] = a[0];
     CHECK(sm7675_remote_vote(Sm7675Remote::Adsp, a, 2) == EINVAL);
     a[1] = {0x3000c, 5};
@@ -160,6 +164,6 @@ int main(int argc, char **) {
     CHECK(sm7675_remote_vote(Sm7675Remote::Adsp, a, 2) == ETIMEDOUT);
     stallRsc = false;
     CHECK(sm7675_remote_vote(Sm7675Remote::Adsp, a, 2) == EBUSY);
-    CHECK(votes.size() == 7);
+    CHECK(votes.size() == 12);
     printf("PASS shared IPCC, QMP and RPMh runtime: %u checks\n", checks);
 }

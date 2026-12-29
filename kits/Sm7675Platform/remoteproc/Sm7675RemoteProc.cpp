@@ -17,7 +17,7 @@ namespace {
 constexpr uint64_t kIpcc = 0x406000, kAoss = 0xc300000, kRsc = 0x17a20000;
 constexpr unsigned kIpccIrq = 32 + 229, kRscIrq = 32 + 5, kRscOffset = 0xd00;
 constexpr unsigned kTcs = 1, kTcsBit = 1u << kTcs;
-constexpr unsigned kVoteOwners = 5, kVoteSlots = 4;
+constexpr unsigned kVoteOwners = 5, kVoteSlots = 5;
 constexpr uint32_t kClients[] = {24, QCOM_IPCC_CLIENT_LPASS};
 
 using Doorbell = void (*)(uint32_t);
@@ -162,8 +162,8 @@ int applyVotes(unsigned owner, const Sm7675RpmhVote *next)
         write(gRsc, kRscOffset, read(gRsc, kRscOffset) | kTcsBit);
         __atomic_store_n(&gRscOwned, true, __ATOMIC_RELEASE);
     }
-    QcomRpmhWrite writes[20];
-    const unsigned n = qcom_rpmh_active_request(&gRscLayout, kTcs, addresses, values, changed, writes, 20);
+    QcomRpmhWrite writes[24];
+    const unsigned n = qcom_rpmh_active_request(&gRscLayout, kTcs, addresses, values, changed, writes, 24);
     if (!n) return EINVAL;
     __atomic_store_n(&gRscComplete, 0u, __ATOMIC_RELEASE);
     for (unsigned i = 0; i < n; ++i) write(gRsc, kRscOffset + writes[i].offset, writes[i].value);
@@ -182,7 +182,7 @@ int applyVotes(unsigned owner, const Sm7675RpmhVote *next)
         gRscUncertain = true;
         return ETIMEDOUT;
     }
-    const unsigned count = qcom_rpmh_finish(&gRscLayout, kTcs, writes, 20);
+    const unsigned count = qcom_rpmh_finish(&gRscLayout, kTcs, writes, 24);
     for (unsigned i = 0; i < count; ++i) write(gRsc, kRscOffset + writes[i].offset, writes[i].value);
     return 0;
 }

@@ -10,6 +10,7 @@
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <libkern/libkern.h>
+#include <kern/kalloc.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include "../drivers/ArmCpu/ArmCpuSleep.h"
@@ -69,3 +70,87 @@ static int uke_sleep_stats_sysctl SYSCTL_HANDLER_ARGS {
     return SYSCTL_OUT(req, buf, (n < (int)sizeof buf ? (size_t)n : sizeof buf - 1) + 1);
 }
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, uke_sleep_stats_sysctl, "A", "");
+
+// The video decoder (drivers/QcomIris/kernel/VtHost.cpp):
+//   kern.unixnu_video_fps        frames a second kept of a layered HEVC stream such as the moving wallpapers, 0 = all
+//   kern.unixnu_video_sessions   what it has done and the sessions it holds
+extern volatile uint32_t vt_host_layer_fps;
+extern int vt_host_report(char *buffer, uint32_t size);
+
+static int uke_video_fps_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    int value = (int)vt_host_layer_fps;
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    if (value < 0 || value > 1000) return EINVAL;
+    vt_host_layer_fps = (uint32_t)value;
+    return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_video_fps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, uke_video_fps_sysctl, "I", "");
+
+static int uke_video_sessions_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    char buf[1024];
+    const int n = vt_host_report(buf, sizeof buf);
+    buf[n] = 0;
+    return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_video_sessions, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, uke_video_sessions_sysctl, "A", "");
+
+//   kern.unixnu_video_debug      the state of the video hardware and its firmware's last messages; writing {uint32} asks the firmware for
+//                                these kinds of messages (1 errors, 2 fatal, 8 high)
+extern int uke_video_report(char *buffer, uint32_t size);
+extern int uke_video_debug_level(uint32_t level);
+
+static int uke_video_debug_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr) {
+        uint32_t level = 0;
+        if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+        if (req->newlen != sizeof level) return EINVAL;
+        int error = SYSCTL_IN(req, &level, sizeof level);
+        if (!error) error = uke_video_debug_level(level);
+        if (error) return error;
+    }
+    const uint32_t size = 4096;
+    char *buf = kalloc_data(size, Z_WAITOK | Z_ZERO);
+    if (!buf) return ENOMEM;
+    const int n = uke_video_report(buf, size);
+    const int error = SYSCTL_OUT(req, buf, (size_t)n + 1);
+    kfree_data(buf, size);
+    return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_video_debug, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, uke_video_debug_sysctl, "S", "");
+
+//   kern.unixnu_video_on         1: macOS is offered the hardware decoders; 0: it decodes in software
+extern volatile uint32_t vt_host_offered;
+SYSCTL_UINT(_kern, OID_AUTO, unixnu_video_on, CTLFLAG_RW | CTLFLAG_LOCKED, (unsigned int *)(uintptr_t)&vt_host_offered, 0, "");
+
+//   kern.unixnu_video_tune       writing {uint32 root clock Hz, uint32 switches} sets the decoder core's clock (0: unchanged) and its
+//                                bring-up switches (1 uncached mappings, 2 highest rail level, 8 no SMMU prefetch, 16 no NoC stall on error, 32 all video GCC branches, 64 no intra-frame collapse) while it is off
+extern int uke_video_tune(uint32_t hz, uint32_t flags);
+static int uke_video_tune_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    uint32_t value[2] = {0, 0};
+    if (!req->newptr) return EINVAL;
+    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    if (req->newlen != sizeof value) return EINVAL;
+    const int error = SYSCTL_IN(req, value, sizeof value);
+    return error ? error : uke_video_tune(value[0], value[1]);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_video_tune, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0, uke_video_tune_sysctl, "S", "");
+
+//   kern.unixnu_video_peek       writing {uint32 offset, uint32 count} reads that many of the decoder core's registers (EBUSY: it is off)
+extern int uke_video_peek(uint32_t offset, uint32_t count, uint32_t *out);
+static int uke_video_peek_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    uint32_t want[2] = {0, 0}, words[64] = {0};
+    if (!req->newptr) return EINVAL;
+    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    if (req->newlen != sizeof want) return EINVAL;
+    int error = SYSCTL_IN(req, want, sizeof want);
+    if (!error) error = uke_video_peek(want[0], want[1], words);
+    return error ? error : SYSCTL_OUT(req, words, want[1] * sizeof words[0]);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_video_peek, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, uke_video_peek_sysctl, "S", "");
