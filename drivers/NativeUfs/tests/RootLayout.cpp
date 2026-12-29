@@ -39,7 +39,7 @@ static void fixture() {
   put64(header+24,1);put64(header+32,511);put64(header+40,6);put64(header+48,506);
   put64(header+72,2);put32(header+80,32);put32(header+84,128);
   entries[0]=1; entries[16]=2;put64(entries+32,8);put64(entries+40,506);
-  for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];
+  for(unsigned i=0;i<6;++i)entries[56+2*i]="unixnu"[i];
   memcpy(manifest,"SHNGROOT",8);put32(manifest+8,1);put32(manifest+12,2);put64(manifest+16,65536);
   for(unsigned i=0;i<2;++i) {
     uint8_t *e=manifest+24+i*128;strcpy(reinterpret_cast<char *>(e),i?"SystemOS":"OS");
@@ -87,6 +87,16 @@ int main(int argc,char **argv) {
   expect([]{put32(manifest+24+52,0);},true,7);
   // A final physical 4K read may include padding, but cannot enter another window.
   expect([]{put64(manifest+24+40,4096+512);put64(manifest+24+128+32,8192);},true,6);
+  // Android's userdata is refused alone and skipped when unixnu follows it.
+  {
+    fixture();for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];checksums();
+    RootLayout layout;const char *why=nullptr;
+    assert(!findRootLayout(&layout,&why) && !strcmp(why,"no unixnu partition"));
+    fixture();put64(entries+40,100);memcpy(entries+128,entries,128);entries[128+16]=3;
+    for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];
+    put64(entries+128+32,120);put64(entries+128+40,200);checksums();userdata=120;
+    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && layout.userdataFirst==120 && layout.userdataLast==200);
+  }
   // Bounded mutation pass checks parser memory safety, not semantic correctness.
   for(unsigned i=0;i<2048;++i) {
     fixture(); unsigned at=(i*313)%4064;manifest[at]^=uint8_t(1+(i%255));checksums();
