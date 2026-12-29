@@ -24,6 +24,7 @@
 #include "dpu/Sm8550Dpu9Planes.h"
 #include "dpu/Sm8550Dpu9Color.h"
 #include "dpu/Sm8550Dpu9Sync.h"
+#include "UkePanelRefresh.h"
 
 #ifndef SHENG_DPU9_HOST_TEST
 #include <IOKit/IOLib.h>
@@ -35,6 +36,10 @@
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#endif
+
+#ifndef SHENG_DPU9_HOST_TEST
+static int uke_panel_change(uint32_t hz);   // 120 or 144; defined with the vblank code below
 #endif
 
 namespace {
@@ -862,7 +867,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
 
 #ifndef SHENG_DPU9_HOST_TEST
     if (!st->io.rdMdp) {
-        if (!gKernelMmio.mapAll()) return false;
+        if (!gKernelMmio.mdp.va && !gKernelMmio.mapAll()) return false;
         st->io = {&gKernelMmio, kRdMdss, kWrMdss, kRdMdp, kWrMdp, kRdDsi, kWrDsi, kNowAbs, kFdtHbb, kBarrier};
     }
 #else
@@ -1295,7 +1300,11 @@ static uint32_t dpu9ActiveScanoutKeys(void *ctx, native_dpu::SurfaceKey *outKeys
 static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
+#ifdef SHENG_DPU9_HOST_TEST
     if (hz != 60u && hz != 90u && hz != 120u && hz != 144u) return false;
+#else
+    if ((hz != 120u && hz != 144u) || uke_panel_change(hz)) return false;   // the two rates this panel is switched between
+#endif
     st->refreshHz = hz;
     return true;
 }
@@ -1959,6 +1968,38 @@ volatile int32_t native_dpu9_dma_test = 0;
 volatile int32_t native_dpu9_cur_mode = 3; // default: single DMA0 unsplit with global OUT_XY.x (verified smooth across midline)
 
 #ifndef SHENG_DPU9_HOST_TEST
+extern "C" boolean_t ml_set_interrupts_enabled(boolean_t enable);
+static MmioRegion gDispCc;
+static int gPanelLast = 0;
+static uint32_t gPanelBusy = 0u;
+static uint32_t dispRd(void *, uint32_t off) { return gDispCc.rd32(off); }
+static void dispWr(void *, uint32_t off, uint32_t v) { gDispCc.wr32(off, v); kBarrier(nullptr); }
+static void panelDelay(unsigned us) { IODelay(us); }
+static void panelSleep(unsigned ms) { IOSleep(ms); }
+static bool panelLock(void) { return ml_set_interrupts_enabled(FALSE); }
+static void panelUnlock(bool was) { (void)ml_set_interrupts_enabled(was); }
+static const uke_panel::Io gPanelIo = {&gKernelMmio, kRdMdp, kWrMdp, kRdDsi, kWrDsi, kBarrier, panelSleep, panelDelay, panelLock, panelUnlock};
+static const uke_panel::ClockIo gClockIo = {nullptr, dispRd, dispWr, panelDelay};
+
+static int uke_panel_change(uint32_t hz) {
+    if (__atomic_exchange_n(&gPanelBusy, 1u, __ATOMIC_ACQ_REL)) return uke_panel::kBusy;
+    int result = uke_panel::kNotRunning;
+    if ((gKernelMmio.mdp.va || gKernelMmio.mapAll()) && (gDispCc.va || gDispCc.mapPhys(0xaf00000u, 0x9000u))) {
+        // Fast enough before the panel speeds up, slower only after it slowed down.
+        const uint32_t khz = uke_panel::clockKhz(gClockIo);
+        const bool clocked = hz != 144u || khz >= 560000u || (khz >= 513000u && uke_panel::setClock(gClockIo, 600000u));
+        result = clocked ? uke_panel::change(gPanelIo, hz) : 100;
+        if ((hz == 120u || result) && uke_panel::clockKhz(gClockIo) > 560000u) {
+            uke_panel::Timing now{};
+            if (!uke_panel::read(gPanelIo, now) && now.line == uke_panel::kLine120) (void)uke_panel::setClock(gClockIo, 514000u);
+        }
+        if (!result) gDpu9.refreshHz = hz;
+    }
+    gPanelLast = result;
+    __atomic_store_n(&gPanelBusy, 0u, __ATOMIC_RELEASE);
+    return result;
+}
+
 static IOMemoryMap *gVblankMdpMap = nullptr;
 static volatile uint32_t *gVblankMdpVa = nullptr;
 static void (*gVblankCb)(void *) = nullptr;
@@ -2197,6 +2238,37 @@ void sheng_dpu_vblank_arm(bool enable) {
 
 uint64_t sheng_dpu_vblank_last_abs(void) {
     return __atomic_load_n(&gVblankLastAbs, __ATOMIC_ACQUIRE);
+}
+
+// The panel's real rate. vsync=144 asks for the switch once, the first time anything needs the rate, so the compositor, the vsync
+// timer and the refresh properties all start from what the panel then does: 144, or 120 if the switch was refused.
+unsigned native_legacy_refresh_hz(void) {
+    static uint32_t decided = 0u;
+    if (const uint32_t hz = __atomic_load_n(&decided, __ATOMIC_ACQUIRE)) return hz;
+    unsigned want = 120u;
+    PE_parse_boot_argn("vsync", &want, sizeof(want));
+    if (want == 144u && uke_panel_change(144u)) want = 120u;
+    __atomic_store_n(&decided, want, __ATOMIC_RELEASE);
+    return want;
+}
+
+int uke_panel_set_hz(int hz) { return (hz == 120 || hz == 144) ? uke_panel_change(uint32_t(hz)) : -1; }
+
+void uke_panel_format(char *buf, size_t cap) {
+    if (!buf || !cap) return;
+    buf[0] = '\0';
+    if (!gKernelMmio.mdp.va) return;
+    uke_panel::Timing t{};
+    const int state = uke_panel::read(gPanelIo, t);
+    const auto &mdp = gKernelMmio.mdp;
+    snprintf(buf, cap,
+        "line=%u state=%d last=%d clk=%ukHz frames=%u/%u under=%u/%u hs=%x/%x tot=%x/%x per=%x vs=%x ve=%x pf=%x cfg=%x/%x dsi=%x/%x trig=%x dma=%x int=%x lane=%x act=%x/%x pw=%x",
+        t.line, state, gPanelLast, gDispCc.va ? uke_panel::clockKhz(gClockIo) : 0u,
+        mdp.rd32(0x350acu), mdp.rd32(0x360acu), mdp.rd32(0x35268u), mdp.rd32(0x36268u), mdp.rd32(0x35008u), mdp.rd32(0x36008u),
+        gKernelMmio.dsi[0].rd32(0x2cu), gKernelMmio.dsi[1].rd32(0x2cu), mdp.rd32(0x3500cu), mdp.rd32(0x3501cu), mdp.rd32(0x35024u),
+        mdp.rd32(0x35170u), mdp.rd32(0x35004u), mdp.rd32(0x35060u), gKernelMmio.dsi[0].rd32(4u), gKernelMmio.dsi[1].rd32(4u),
+        gKernelMmio.dsi[0].rd32(0x84u), gKernelMmio.dsi[0].rd32(0x3cu), gKernelMmio.dsi[0].rd32(0x110u), gKernelMmio.dsi[0].rd32(0xa8u),
+        mdp.rd32(0x3502cu), mdp.rd32(0x35034u), mdp.rd32(0x35014u));
 }
 #endif
 }

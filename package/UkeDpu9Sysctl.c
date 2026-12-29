@@ -38,6 +38,9 @@ extern volatile uint32_t native_legacy_rej_state[3];
 extern volatile uint32_t native_legacy_rej_options[3];
 extern volatile uint64_t native_legacy_rej_surfaces[4];
 extern bool native_dpu_ubwc_ready(void);
+extern void uke_panel_format(char *buf, size_t cap);
+extern int uke_panel_set_hz(int hz);
+extern unsigned native_legacy_refresh_hz(void);
 
 static int uke_dpu_ubwc_scanout_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -316,5 +319,27 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_dpu9_pipe_dump,
             CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, uke_dpu9_pipe_dump_sysctl, "A",
             "SM7675 DPU 9.x VIG0/1 DMA0/1/2 LM0/1 & SMMU FSR live dump");
+
+// The panel's refresh rate: 120 or 144. Reading "kern.unixnu_panel" tells what the hardware does; writing "kern.unixnu_panel_hz" switches.
+static int uke_panel_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    char buf[640];
+    uke_panel_format(buf, sizeof(buf));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, uke_panel_sysctl, "A",
+            "Live panel timing, display clock and underruns");
+
+static int uke_panel_hz_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    int value = (int)native_legacy_refresh_hz();
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    if (value != 120 && value != 144) return EINVAL;
+    return uke_panel_set_hz(value) ? EIO : 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, uke_panel_hz_sysctl, "I",
+            "Switch the panel between 120 and 144 Hz; reads the rate given to the compositor at boot");
 
 void uke_dpu9_sysctl_anchor(void) {}
