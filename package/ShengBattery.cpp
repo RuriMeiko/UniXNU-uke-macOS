@@ -67,7 +67,7 @@ extern "C" {volatile int32_t native_charger_stats[16];}
 extern "C" {volatile int32_t native_charger_auth_stats[32];}
 
 namespace {
-constexpr uint32_t kRequestMs = 2000, kUcsiTimeoutMs = 5000, kRefreshMs = 60000, kRetryMs = 5000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+constexpr uint32_t kRequestMs = 2000, kUcsiTimeoutMs = 5000, kRefreshMs = 60000, kWatchMs = 2000, kWatchReadings = 450, kRetryMs = 5000, kSlowEvery = 10, kRing = 16, kMessage = 560;
 // XM_PROP_CC_ORIENTATION in the stock Uke qti_battery_charger module.
 constexpr uint32_t kCcOrientationProperty = 52, kCcTimeoutMs = 300;
 constexpr unsigned kAltModeAckLimit = 32, kAltModeLogLimit = 48, kAltModeTimeoutMs = 5000;
@@ -967,11 +967,24 @@ class ShengBattery : public IOPMPowerSource {
         if (!self || !self->wasUp) return;
         sheng_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         self->handle(BmAnswer);
-        sender->setTimeoutMS(kRefreshMs);
+        if (gWatch) --gWatch;
+        sender->setTimeoutMS(gWatch ? kWatchMs : kRefreshMs);
     }
+    static volatile uint32_t gWatch;   // readings left at the quick pace
+    static ShengBattery *gOnly;
 
 public:
+    // kern.unixnu_battery_watch: battery and charger are read every two seconds for a quarter of an hour, to measure what the tablet draws
+    static int watch(int want) {
+        if (want >= 0) {
+            if (!gOnly || !gOnly->refresh) return -1;
+            gWatch = want ? kWatchReadings : 0;
+            gOnly->refresh->setTimeoutMS(1);
+        }
+        return gWatch != 0;
+    }
     void free() override {
+        if (gOnly == this) gOnly = nullptr;
         if (request) request->cancelTimeout();
         if (refresh) refresh->cancelTimeout();
         if (authTimer) authTimer->cancelTimeout();
@@ -1041,6 +1054,7 @@ public:
             altModeAux = altModeTimer && PE_parse_boot_argn("uke-dp-aux", &enableAux, sizeof enableAux) && enableAux == 1;
         }
         native_battery_stats[0] = 1;
+        gOnly = this;
         const ShengAdspClient client = {&ShengBattery::dspState, &ShengBattery::dspReceive};
         channel = sheng_adsp_channel ? sheng_adsp_channel("PMIC_RTR_ADSP_APPS", 1024, 4, 0, &client, this) : nullptr;
         if (!channel) return false;
@@ -1050,6 +1064,9 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(ShengBattery, IOPMPowerSource)
+volatile uint32_t ShengBattery::gWatch;
+ShengBattery *ShengBattery::gOnly;
+extern "C" int uke_battery_watch(int want) {return ShengBattery::watch(want);}
 
 // Called by BatteryProbe.cpp once this file's classes are registered.
 extern "C" void sheng_battery_start(void) {

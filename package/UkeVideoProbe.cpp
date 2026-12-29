@@ -55,6 +55,8 @@ constexpr uint32_t kActlr = 0x103;
 constexpr uint64_t kSfQtb = 0x1451000;   // the multimedia NoC's port into the apps SMMU (stream IDs 0x1800 to 0x1bff)
 extern "C" {extern bool qcom_iris_mmu_uncached; extern uint32_t qcom_iris_frame_collapse;}
 volatile uint32_t gTuneFlags;
+IOLock *gStartLock;
+bool gStartTried;
 constexpr struct {uint32_t physical, iova, word;} kDeviceRegions[] = {
     {0x17421000, 0xffade000, 21}, {0x00508000, 0xffadf000, 19}, {0x0aae0000, 0xffae0000, 11},
 };
@@ -804,14 +806,26 @@ extern "C" void uke_video_probe(void)
         const uint32_t rootHz = reqMhz * 3000000u;
         if (sm7675_video_cc_mvs0_rate_supported(rootHz)) v.targetMvs0Hz = rootHz;
     }
-    if (!start()) {
-        IOLog("UKE Iris: stage %d error %d\n", native_video_stats[0], native_video_stats[1]);
-        return;
-    }
     if (mode < 2) return;
     v.encoder = mode == 3;
-    __atomic_store_n(&v.ready, true, __ATOMIC_RELEASE);
-    qcom_iris_video_publish();
+    gStartLock = IOLockAlloc();
+    qcom_iris_video_publish();   /* names the device to macOS; no hardware is touched */
+}
+
+/* kern.unixnu_video_on=1: maps the core and boots its firmware, the first time it is asked for. Never at boot: a core left stuck by a
+ * crash would otherwise take every later boot down with it. A failed start is not tried again until the tablet restarts. */
+extern "C" int uke_video_enable(void)
+{
+    if (!gStartLock) return ENXIO;
+    IOLockLock(gStartLock);
+    if (!gStartTried) {
+        gStartTried = true;
+        if (start()) __atomic_store_n(&v.ready, true, __ATOMIC_RELEASE);
+        else IOLog("UKE Iris: stage %d error %d\n", native_video_stats[0], native_video_stats[1]);
+    }
+    const bool ready = __atomic_load_n(&v.ready, __ATOMIC_ACQUIRE);
+    IOLockUnlock(gStartLock);
+    return ready ? 0 : EIO;
 }
 
 /* kern.unixnu_video_debug: what the video hardware is doing, read without powering anything on. The queue indices tell whether the
@@ -920,7 +934,13 @@ extern "C" int uke_video_tune(uint32_t hz, uint32_t flags)
 extern "C" int uke_video_peek(uint32_t offset, uint32_t count, uint32_t *out)
 {
     if (!v.lock || v.faulted) return ENXIO;
-    if ((offset & 3) || !count || count > 64 || offset >= 0x10000 || offset + count * 4 > 0x10000) return EINVAL;
+    /* only registers the firmware itself reads or writes: an address nothing answers takes the whole system down */
+    static const struct {uint32_t first, last;} known[] = {{0x70, 0x74}, {0x4400, 0x4404}, {0x4414, 0x441c}, {0x4460, 0x4460},
+        {0x4468, 0x446c}, {0x4474, 0x447c}, {0x8008, 0x8014}};
+    if ((offset & 3) || !count || count > 4) return EINVAL;
+    bool allowed = false;
+    for (const auto &k : known) allowed |= offset >= k.first && offset + 4 * (count - 1) <= k.last;
+    if (!allowed) return EPERM;
     IOLockLock(v.lock);
     int rc = 0;
     if (!v.core.powered || !(rd(v.vpu, 0xb0080) & 2)) rc = EBUSY;

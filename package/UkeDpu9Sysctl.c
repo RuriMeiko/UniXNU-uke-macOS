@@ -41,7 +41,7 @@ extern volatile uint64_t native_legacy_rej_surfaces[4];
 extern bool native_dpu_ubwc_ready(void);
 extern void uke_panel_format(char *buf, size_t cap);
 extern int uke_panel_set_hz(int hz);
-extern unsigned native_legacy_refresh_hz(void);
+extern unsigned uke_panel_hz_now(void);
 
 static int uke_dpu_ubwc_scanout_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -339,7 +339,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG
 
 static int uke_panel_hz_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-    int value = (int)native_legacy_refresh_hz();
+    int value = (int)uke_panel_hz_now();
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
@@ -347,6 +347,6 @@ static int uke_panel_hz_sysctl SYSCTL_HANDLER_ARGS {
     return uke_panel_set_hz(value) ? EIO : 0;
 }
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, uke_panel_hz_sysctl, "I",
-            "Switch the panel between 120 and 144 Hz; reads the rate given to the compositor at boot");
+            "Switch the panel between 120 and 144 Hz; reads the rate it runs at");
 
 void uke_dpu9_sysctl_anchor(void) {}

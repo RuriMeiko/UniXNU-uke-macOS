@@ -71,6 +71,18 @@ static int uke_sleep_stats_sysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, uke_sleep_stats_sysctl, "A", "");
 
+//   kern.unixnu_battery_watch    1: battery and charger are read every 2 s (for 15 minutes), to measure what the tablet draws; 0: every minute
+extern int uke_battery_watch(int want);   // want < 0 only asks
+static int uke_battery_watch_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    int value = uke_battery_watch(-1), changed = 0;
+    const int error = sysctl_io_number(req, value, sizeof value, &value, &changed);
+    if (error || !changed) return error;
+    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    return uke_battery_watch(value != 0) < 0 ? ENXIO : 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_battery_watch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, uke_battery_watch_sysctl, "I", "");
+
 // The video decoder (drivers/QcomIris/kernel/VtHost.cpp):
 //   kern.unixnu_video_fps        frames a second kept of a layered HEVC stream such as the moving wallpapers, 0 = all
 //   kern.unixnu_video_sessions   what it has done and the sessions it holds
@@ -125,7 +137,17 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_video_debug, CTLTYPE_OPAQUE | CTLFLAG_RW | C
 
 //   kern.unixnu_video_on         1: macOS is offered the hardware decoders; 0: it decodes in software
 extern volatile uint32_t vt_host_offered;
-SYSCTL_UINT(_kern, OID_AUTO, unixnu_video_on, CTLFLAG_RW | CTLFLAG_LOCKED, (unsigned int *)(uintptr_t)&vt_host_offered, 0, "");
+extern int uke_video_enable(void);
+static int uke_video_on_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    int on = vt_host_offered != 0, changed = 0;
+    int error = sysctl_io_number(req, on, sizeof on, &on, &changed);
+    if (error || !changed) return error;
+    if (on && (error = uke_video_enable())) return error;   // the first 1 starts the video hardware
+    vt_host_offered = on != 0;
+    return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_video_on, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, uke_video_on_sysctl, "I", "");
 
 //   kern.unixnu_video_tune       writing {uint32 root clock Hz, uint32 switches} sets the decoder core's clock (0: unchanged) and its
 //                                bring-up switches (1 uncached mappings, 2 highest rail level, 8 no SMMU prefetch, 16 no NoC stall on error, 32 all video GCC branches, 64 no intra-frame collapse) while it is off

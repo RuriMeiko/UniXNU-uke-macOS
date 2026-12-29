@@ -1106,6 +1106,10 @@ extern "C" void sheng_cpufreq_poll(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
+    // The GPU heartbeat calls this every 30 s for its record. Once is enough: a second run would undo kern.unixnu_cpu_* and open the
+    // latch that keeps a hot chip from its highest clocks.
+    static volatile uint32_t once;
+    if (__atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL)) return;
     unsigned mode = 0, capMHz = 0, minMHz = 691, eMinMHz = 576, boostMs = 1200, frameMs = 400, framePct = 85, hidBoost = 1;
     unsigned boostEn = 1, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));

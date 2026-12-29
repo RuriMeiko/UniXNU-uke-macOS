@@ -2246,6 +2246,8 @@ unsigned native_legacy_refresh_hz(void) {
     return want;
 }
 
+// What the panel runs at now, for reading kern.unixnu_panel_hz.
+unsigned uke_panel_hz_now(void) { return gDpu9.refreshHz; }
 int uke_panel_set_hz(int hz) { return (hz == 120 || hz == 144) ? uke_panel_change(uint32_t(hz)) : -1; }
 
 void uke_panel_format(char *buf, size_t cap) {
