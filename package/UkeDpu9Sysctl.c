@@ -31,6 +31,7 @@ extern void uke_dpu9_format_pipe_dump(char *buf, size_t cap);
 extern volatile int32_t native_gpu_dcvs_ext[8];
 extern volatile uint32_t native_gpu_llcc[16];
 extern volatile uint32_t native_cpufreq_sched_ext[12];
+extern volatile int32_t native_cpufreq_tune[4];
 extern volatile uint32_t native_legacy_swap_accepted_count;
 extern volatile uint32_t native_legacy_swap_rejected_count;
 extern volatile uint32_t native_legacy_rej_reason;
@@ -172,6 +173,12 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpu_sched,
             CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, uke_cpu_sched_sysctl, "A",
             "SM7675 big.LITTLE AMP scheduler, dynamic L3 and memory BCM live diagnostics");
+
+// Clock governor, adjustable while running; the vendor's own profile holds clocks far shorter than these defaults.
+SYSCTL_INT(_kern, OID_AUTO, unixnu_cpu_touch_ms, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&native_cpufreq_tune[0], 0, "ms at full clock after a touch");
+SYSCTL_INT(_kern, OID_AUTO, unixnu_cpu_frame_ms, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&native_cpufreq_tune[1], 0, "ms a frame counts as drawing");
+SYSCTL_INT(_kern, OID_AUTO, unixnu_cpu_frame_pct, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&native_cpufreq_tune[2], 0, "clock floor while drawing, % of max");
+SYSCTL_INT(_kern, OID_AUTO, unixnu_cpu_hold_ms, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&native_cpufreq_tune[3], 0, "ms A720/X4 clocks are held after load drops");
 
 static int uke_dpu9_cct_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)

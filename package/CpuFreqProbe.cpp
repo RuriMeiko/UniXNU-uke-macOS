@@ -49,6 +49,9 @@ void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) __at
 /* Live CPU/L3/AMP scheduler telemetry exported to UkeDpu9Sysctl.c (kern.unixnu_cpu_sched):
  * [0..2]=voteMHz[0..2] [3]=l3MHz [4]=l3MaxMHz [5]=memTier [6]=recMask [7]=recChanges [8..10]=stateMHz[0..2] */
 volatile uint32_t native_cpufreq_sched_ext[12] = {};
+// Adjustable while running (kern.unixnu_cpu_*): [0] ms at full clock after a touch, [1] ms a frame counts as drawing,
+// [2] clock floor while drawing (% of max), [3] ms an A720/X4 clock is held after the load drops.
+volatile int32_t native_cpufreq_tune[4] = {1200, 400, 85, 750};
 __attribute__((weak)) bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
     (void)out;
     return false;
@@ -222,7 +225,10 @@ struct Levels {
 Levels gLevels[3];
 uint32_t gFloorKHz;
 uint32_t gEFloorKHz = 768000;
-unsigned gBoostMs, gFrameMs, gFramePct;
+inline unsigned tune(unsigned i, unsigned most) {
+    const int32_t v = __atomic_load_n(&native_cpufreq_tune[i], __ATOMIC_RELAXED);
+    return v < 0 ? 0 : ((unsigned)v > most ? most : (unsigned)v);
+}
 bool gHidBoost = true;
 bool gBoostEnabled;
 bool gMemBcmEnabled = true;
@@ -682,7 +688,6 @@ void governorThread(void *, wait_result_t) {
     uint64_t downNs[3] = {}, quietNs[3] = {};
     bool ready[3] = {};
     uint64_t boostAbs = 0, boostEnd = 0;
-    nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
     // Upstream 09c206b: only real input extends a boost, never the idle tick.
     auto hidActivity = [&]() -> uint32_t {
         uint32_t count = &native_hid_input_events ? native_hid_input_events[6] : 0;
@@ -698,7 +703,6 @@ void governorThread(void *, wait_result_t) {
         return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0];
     };
     uint64_t frameAbs = 0, frameEnd = 0;
-    nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
     uint32_t submits = gpuSubmitCount();
     uint64_t lastSubmitNs = 0;
     bool haveSubmit = false;
@@ -718,6 +722,8 @@ void governorThread(void *, wait_result_t) {
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
+        nanoseconds_to_absolutetime((uint64_t)tune(0, 10000) * 1000000, &boostAbs);
+        nanoseconds_to_absolutetime((uint64_t)tune(1, 10000) * 1000000, &frameAbs);
         const uint32_t nowHid = hidActivity();
         if (boostAbs && nowHid != hidCount) {
             hidCount = nowHid;
@@ -821,7 +827,7 @@ void governorThread(void *, wait_result_t) {
                 }
             }
             if (framing)
-                while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * gFramePct) ++want;
+                while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[nonTurboMax] * tune(2, 100)) ++want;
             if (d > 0) {
                 quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;
                 if (boost) want = nonTurboMax;
@@ -854,7 +860,7 @@ void governorThread(void *, wait_result_t) {
             } else if (want < cur[d]) {
                 downNs[d] += ns;
                 // Hold M/P clusters longer (750 ms) to avoid cross-core migration drops on single-core bursts.
-                const uint64_t downHoldNs = (d > 0) ? 750000000ull : 250000000ull;
+                const uint64_t downHoldNs = (d > 0) ? (uint64_t)tune(3, 5000) * 1000000ull : 250000000ull;
                 if ((cur[d] == l.count && !boostAllowed) || downNs[d] >= downHoldNs) {
                     cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
                 }
@@ -1110,10 +1116,10 @@ extern "C" void sheng_cpufreq_probe(void) {
     PE_parse_boot_argn("cpufreq-hid-boost", &hidBoost, sizeof(hidBoost));
     gHidBoost = (hidBoost != 0);
     PE_parse_boot_argn("cpufreq-frame-ms", &frameMs, sizeof(frameMs));
-    gBoostMs = boostMs;
+    native_cpufreq_tune[0] = (int32_t)boostMs;
     PE_parse_boot_argn("cpufreq-frame-pct", &framePct, sizeof(framePct));
-    gFrameMs = frameMs;
-    gFramePct = framePct > 100 ? 100 : framePct;
+    native_cpufreq_tune[1] = (int32_t)frameMs;
+    native_cpufreq_tune[2] = (int32_t)(framePct > 100 ? 100 : framePct);
     gFloorKHz = minMHz * 1000;
     gEFloorKHz = eMinMHz * 1000;
     PE_parse_boot_argn("cpufreq-boost", &boostEn, sizeof(boostEn));
