@@ -1,0 +1,94 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -172,14 +172,20 @@
+  * SM7675 core placement, switchable while running (kern.unixnu_sched_place):
+  *   1  an A520 leaves a queued thread to the A720/X4 that was already woken for it
+  *   2  utility and background threads use an idle A520 before waking a fast core
++ *   4  the X4 is for drawing: the compositor's threads take it from lesser work instead of settling for an A720, and
++ *      threads below the foreground app's priority wake on an A720 while one is idle
+  */
+ #define UKE_PLACE_LEAVE 1
+ #define UKE_PLACE_LOW   2
++#define UKE_PLACE_PRIME 4
++#define UKE_FRAME_PRI   63      /* the compositor is fixed at 79; applications stay at 47 or below */
++#define UKE_MID_CPUS    0x78ULL
+ #define UKE_SLOW_CPUS   0x07ULL
+ #define UKE_FAST_CPUS   0xf8ULL
+ unsigned int uke_sched_place = UKE_PLACE_LEAVE | UKE_PLACE_LOW;
+ unsigned int uke_sched_left = 0;
+ unsigned int uke_sched_low = 0;
++unsigned int uke_sched_prime = 0;
+ 
+ static inline int
+ sched_pick_idle_cpu(processor_set_t pset, thread_t thread, uint64_t map, int last_chosen, bool use_next)
+@@ -191,6 +197,11 @@
+ 		os_atomic_inc(&uke_sched_low, relaxed);
+ 		return lsb_first(map & UKE_SLOW_CPUS);
+ 	}
++	if (sheng_edge_prime_cpu == 7 && (os_atomic_load(&uke_sched_place, relaxed) & UKE_PLACE_PRIME) != 0 &&
++	    thread->base_pri < BASEPRI_FOREGROUND && thread->sched_pri < BASEPRI_FOREGROUND &&
++	    (map & UKE_MID_CPUS) != 0) {
++		map &= UKE_MID_CPUS;
++	}
+ 	if (sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64) {
+ 		if ((map & (1ULL << sheng_edge_prime_cpu)) != 0) {
+ 			return sheng_edge_prime_cpu;
+@@ -231,6 +242,31 @@
+ 	return true;
+ }
+ 
++/*
++ * The X4 when a drawing thread should take it from what runs there now, or PROCESSOR_NULL: it must be running (an idle one is
++ * found by the ordinary search), run something of lower priority that is not itself drawing, and have no urgent AST pending.
++ * The thread it displaces finds an idle core on its way out. Called with the pset locked.
++ */
++static inline processor_t
++uke_prime_for_frame(processor_set_t pset, thread_t thread)
++{
++	if (sheng_edge_prime_cpu != 7 || (os_atomic_load(&uke_sched_place, relaxed) & UKE_PLACE_PRIME) == 0 ||
++	    thread->sched_pri < UKE_FRAME_PRI || thread->sched_pri >= BASEPRI_RTQUEUES ||
++	    thread->bound_processor != PROCESSOR_NULL) {
++		return PROCESSOR_NULL;
++	}
++	const uint64_t running = pset->cpu_state_map[PROCESSOR_RUNNING] & pset->recommended_bitmask & ~pset->pending_AST_URGENT_cpu_mask;
++	if (!bit_test(running, sheng_edge_prime_cpu)) {
++		return PROCESSOR_NULL;
++	}
++	processor_t prime = processor_array[sheng_edge_prime_cpu];
++	if (prime->current_pri >= UKE_FRAME_PRI) {
++		return PROCESSOR_NULL;
++	}
++	os_atomic_inc(&uke_sched_prime, relaxed);
++	return prime;
++}
++
+ static inline bool
+ sheng_thread_should_upmigrate(processor_t processor, thread_t thread)
+ {
+@@ -5330,6 +5366,12 @@
+ 	/* No realtime threads from this point on */
+ 	assert(thread->sched_pri < BASEPRI_RTQUEUES);
+ 
++	processor_t prime_processor = uke_prime_for_frame(pset, thread);
++	if (prime_processor != PROCESSOR_NULL) {
++		pset->last_chosen = prime_processor->cpu_id;
++		return prime_processor;
++	}
++
+ 	integer_t lowest_priority = MAXPRI + 1;
+ 	integer_t lowest_count = INT_MAX;
+ 	processor_t lp_processor = PROCESSOR_NULL;
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2826,6 +2826,9 @@
+ SYSCTL_UINT(_kern, OID_AUTO, unixnu_sched_place, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &uke_sched_place, 0, "");
+ SYSCTL_UINT(_kern, OID_AUTO, unixnu_sched_left, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &uke_sched_left, 0, "");
+ SYSCTL_UINT(_kern, OID_AUTO, unixnu_sched_low, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &uke_sched_low, 0, "");
++/* bit 2 of unixnu_sched_place: the X4 is kept for drawing; and how often the compositor took it */
++extern unsigned int uke_sched_prime;
++SYSCTL_UINT(_kern, OID_AUTO, unixnu_sched_prime, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &uke_sched_prime, 0, "");
+ 
+ extern uint64_t sysctl_sched_recommended_cores;
+ SYSCTL_QUAD(_kern, OID_AUTO, sched_recommended_cores,

@@ -279,3 +279,4 @@ zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 ../exp-16k/sheng-edge-prime-cpu.patch
 ../exp-16k/uke-sm7675-x4-scheduler.patch
 ../exp-16k/uke-sm7675-core-placement.patch
+../exp-16k/uke-sm7675-prime-for-frames.patch
