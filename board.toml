@@ -728,14 +728,15 @@ kernel_args = [
   # "sheng-fb-gpu=1",
   "fb-bgra=1",
   "fb-half=2",
-  "ca-triple-buffer=1",
-  # "ca-free-wakeup=1",
+  # "ca-triple-buffer=1",  # the V2 driver already does this unless told ca-triple-buffer=0
+  # Wake the compositor when a frame needs it instead of on the next vsync edge; off while /tmp/nm_disable_free_wakeup exists.
+  "ca-free-wakeup=1",
   # "uke-dpu-scanout=3",
   # "sheng-gpu-pool=1536",
   # Upstream macOS 27.3 display vsync & Data protection emulation (NativeLegacyDisplay + kpi_vfs):
-  # The firmware lights the panel at 120 Hz (INTF1/2 frame counters: 120/s); a 144 Hz promise made frames uneven.
-  # 144 Hz also needs the panel's timing switch: h-front-porch 113 -> 18 and DCS b2/b3 (stock dtbo, timing@144).
-  "vsync=120",
+  # The firmware lights the panel at 120 Hz; the kernel switches the panel itself to 144 (package/UkePanelRefresh.h) before it
+  # promises macOS that rate, and promises 120 if the switch is refused. INTF1/2 frame counters measured 144.15/s.
+  "vsync=144",
   "owner-dataprotect=1",
   # stage the owner-built NativeAdrenoMetal bundle (addon blob) into Data so the
   # render server opens a native Metal device; iconservicesagent then keeps
