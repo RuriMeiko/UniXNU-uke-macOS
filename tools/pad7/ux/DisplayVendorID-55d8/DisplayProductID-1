@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>DisplayProductID</key>
+	<integer>1</integer>
+	<key>DisplayProductName</key>
+	<string>Xiaomi Pad 7 11.2" 3.2K P3</string>
+	<key>DisplayVendorID</key>
+	<integer>21976</integer>
+	<key>IOGFlags</key>
+	<integer>4</integer>
+	<key>default-resolution</key>
+	<data>
+	AAAGQAAABCwAAAAA
+	</data>
+	<key>scale-resolutions</key>
+	<array>
+		<data>
+		AAAMgAAACFg=
+		</data>
+		<data>
+		AAALQAAAB4I=
+		</data>
+		<data>
+		AAAKAAAABqw=
+		</data>
+		<data>
+		AAAPAAAACgQ=
+		</data>
+	</array>
+</dict>
+</plist>
