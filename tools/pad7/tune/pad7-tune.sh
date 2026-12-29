@@ -95,15 +95,15 @@ cmd_profile() {
   case "$mode" in
     cool)
       # Cool & battery-friendly: 120 Hz, short touch boost, low drawing floor, quick drop to E-cores
-      hz=120; touch_ms=120; frame_ms=40; frame_pct=45; hold_ms=40; place=3
+      hz=120; touch_ms=120; frame_ms=40; frame_pct=45; hold_ms=40; place=59
       ;;
     balanced)
       # Daily driver default: 120 Hz, snappy touch boost, moderate drawing floor
-      hz=120; touch_ms=220; frame_ms=80; frame_pct=65; hold_ms=80; place=3
+      hz=120; touch_ms=220; frame_ms=80; frame_pct=65; hold_ms=80; place=59
       ;;
     max)
       # Maximum smoothness: 144 Hz, longer touch/frame boost, higher P/X4 floor
-      hz=144; touch_ms=350; frame_ms=150; frame_pct=85; hold_ms=140; place=3
+      hz=144; touch_ms=350; frame_ms=150; frame_pct=85; hold_ms=140; place=59
       ;;
     *)
       echo "Usage: pad7-tune.sh profile <cool|balanced|max>" >&2
@@ -181,14 +181,9 @@ cmd_lean_8gb() {
 cmd_wallpaper() {
   mode="${1:-}"
   case "$mode" in
-    static)
-      # Stop aerial live wallpaper playback (saves ~4-5 CPU cores when HW video decode is off)
-      run defaults write com.apple.wallpaper AerialsPaused -bool true
-      run killall WallpaperVideoExtension || true
-      ;;
-    dynamic)
-      run defaults delete com.apple.wallpaper AerialsPaused || true
-      run killall WallpaperAgent || true
+    static|dynamic)
+      # A still picture saves ~4-5 CPU cores when HW video decode is off. macOS has no switch that pauses a moving wallpaper.
+      run /usr/local/bin/pad7-wallpaper "$mode"
       ;;
     *)
       echo "Usage: pad7-tune.sh wallpaper <static|dynamic>" >&2

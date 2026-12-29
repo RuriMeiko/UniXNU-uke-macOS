@@ -1,5 +1,6 @@
 #!/bin/sh
-# Install Pad7Control.app + pad7-tune.sh + pad7-perfd + Tianma 0a ICC profile on Pad 7 (runs as root on macOS).
+# Install Pad7Control.app + pad7-tune.sh + pad7-perfd + the color profiles on Pad 7 (runs as root on macOS).
+#   install.sh [BUILD]        PAD7_PROFILE=0a|0b|p3 chooses the display profile; without it the one in use stays.
 set -eu
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PAD7=$(CDPATH= cd -- "$DIR/.." && pwd)
@@ -12,11 +13,20 @@ U=$(stat -f %Su /dev/console); I=$(id -u "$U")
 mkdir -p /usr/local/bin /var/db/pad7-tune
 cp "$PAD7/tune/pad7-tune.sh" /usr/local/bin/pad7-tune.sh
 chown root:wheel /usr/local/bin/pad7-tune.sh; chmod 755 /usr/local/bin/pad7-tune.sh
+for t in pad7-wallpaper pad7-sound; do
+  [ -x "$BUILD/bin/$t" ] || continue
+  cp "$BUILD/bin/$t" /usr/local/bin/$t; chown root:wheel /usr/local/bin/$t; chmod 755 /usr/local/bin/$t
+done
+# The two choices the menu bar app writes belong to the user at the screen; pad7-perfd checks what it reads from them.
+[ -f /var/db/pad7-tune/perf-mode ] || printf 'auto\n' > /var/db/pad7-tune/perf-mode
+[ -f /var/db/pad7-tune/cct ] || printf '0\n' > /var/db/pad7-tune/cct
+chown "$U" /var/db/pad7-tune/perf-mode /var/db/pad7-tune/cct; chmod 644 /var/db/pad7-tune/perf-mode /var/db/pad7-tune/cct
 
-# 2. Install ICC helper + Tianma 0a profile
+# 2. Install the ICC helper and the profiles of both panels. Which panel a tablet has is not known here, so no choice is made for it.
 if [ -x "$BUILD/bin/pad7-set-icc" ]; then
   cp "$BUILD/bin/pad7-set-icc" "$PAD7/color/pad7-set-icc"
-  sh "$PAD7/color/install-color.sh" 0a
+  sh "$PAD7/color/install-color.sh" files
+  if [ -n "${PAD7_PROFILE:-}" ]; then launchctl asuser "$I" sudo -u "$U" sh "$PAD7/color/install-color.sh" use "$PAD7_PROFILE"; fi
 fi
 
 # 3. Install pad7-perfd LaunchDaemon

@@ -12,7 +12,7 @@ for p in cool balanced max; do
   out=$(sh "$S" --dry-run profile "$p")
   printf '%s\n' "$out" | grep -q "kern.unixnu_cpu_touch_ms="
   printf '%s\n' "$out" | grep -q "kern.unixnu_panel_hz="
-  printf '%s\n' "$out" | grep -q "kern.unixnu_sched_place=3"
+  printf '%s\n' "$out" | grep -q "kern.unixnu_sched_place=59"
   checks=$((checks + 3))
 done
 
@@ -31,8 +31,8 @@ printf '%s\n' "$out_revert" | grep -q "launchctl enable system/com.apple.netbios
 checks=$((checks + 4))
 
 # Verify wallpaper static/dynamic
-sh "$S" --dry-run wallpaper static | grep -q "AerialsPaused -bool true"
-sh "$S" --dry-run wallpaper dynamic | grep -q "defaults delete com.apple.wallpaper AerialsPaused"
+sh "$S" --dry-run wallpaper static | grep -q "pad7-wallpaper static"
+sh "$S" --dry-run wallpaper dynamic | grep -q "pad7-wallpaper dynamic"
 checks=$((checks + 2))
 
 # Verify fastboot arms without rebooting unless --reboot is passed

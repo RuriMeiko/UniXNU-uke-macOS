@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // pad7-perfd: lightweight thermal-aware adaptive refresh (120/144 Hz) and SM7675 governor daemon for Xiaomi Pad 7.
 // Reads mode from /var/db/pad7-tune/perf-mode (auto|cool|balanced|max), publishes status to /tmp/pad7_perf_state.json.
+// Also keeps the display at the color temperature in /var/db/pad7-tune/cct (0 = as it is, 3000..8000 K). Both files belong to the user
+// of the tablet, so the menu bar app changes them without a password; what is read from them is checked here.
+//   pad7-perfd [--dry-run] [--once]
 //
 // Build on macOS:
 //   clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -o pad7-perfd pad7-perfd.c \
@@ -9,6 +12,7 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
+#include <IOKit/IOKitLib.h>
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
 #include <errno.h>
@@ -20,6 +24,7 @@
 #include <unistd.h>
 
 static const char *kModeFile  = "/var/db/pad7-tune/perf-mode";
+static const char *kCctFile   = "/var/db/pad7-tune/cct";
 static const char *kStateJson = "/tmp/pad7_perf_state.json";
 static volatile sig_atomic_t gRunning = 1;
 
@@ -38,9 +43,29 @@ static int readIntSysctl(const char *name, int *out) {
     return sysctlbyname(name, out, &len, NULL, 0);
 }
 
-static void writeIntIfChanged(const char *name, int value, int *cached) {
-    if (*cached == value) return;
-    if (sysctlbyname(name, NULL, NULL, &value, sizeof value) == 0) *cached = value;
+// Compared with what the kernel has now, not with the last value written: pad7-tune.sh and a user at the shell write these too.
+static void writeInt(const char *name, int value) {
+    int now = 0;
+    if (readIntSysctl(name, &now) == 0 && now != value) (void)sysctlbyname(name, NULL, NULL, &value, sizeof value);
+}
+
+// Until the screen goes dark or lights up, or ms have passed. *state is the kernel's word for it, bit 0 = dark.
+static void waitForScreen(uint32_t *state, uint32_t ms) {
+    uint32_t ask[2] = {*state, ms};
+    size_t len = sizeof *state;
+    if (sysctlbyname("kern.unixnu_screen_wait", state, &len, ask, sizeof ask) != 0 && errno != EINTR) sleep(ms / 1000u);
+}
+
+static int32_t batteryTemperature(void) {
+    int32_t dC = INT32_MIN;
+    io_service_t battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMPowerSource"));
+    if (!battery) return dC;
+    CFTypeRef t = IORegistryEntryCreateCFProperty(battery, CFSTR("Temperature"), NULL, 0);   // hundredths of a degree C
+    int value = 0;
+    if (t && CFGetTypeID(t) == CFNumberGetTypeID() && CFNumberGetValue(t, kCFNumberIntType, &value) && value > -4000 && value < 12000) dC = value / 10;
+    if (t) CFRelease(t);
+    IOObjectRelease(battery);
+    return dC;
 }
 
 static void readPower(bool *onBattery, int32_t *battPct) {
@@ -72,17 +97,33 @@ static Pad7PerfMode readModeFile(void) {
     return pad7_parse_mode(buf);
 }
 
+static void applyCct(void) {
+    FILE *f = fopen(kCctFile, "r");
+    if (!f) return;   // never chosen: leave the kernel's own setting
+    int kelvin = -1;
+    if (fscanf(f, "%d", &kelvin) != 1) kelvin = -1;
+    fclose(f);
+    if (kelvin == 0 || (kelvin >= 3000 && kelvin <= 8000)) writeInt("kern.unixnu_dpu9_cct", kelvin);
+}
+
+// Written when what it says has changed (whole degrees), not at every look: this loop never ends and the file is on the flash.
 static void writeStateJson(const Pad7PerfInput *in, const Pad7PerfTarget *t) {
-    char tmp[128];
+    static char last[96];
+    char now[sizeof last], tmp[128];
+    snprintf(now, sizeof now, "%d %d %d %d %d %d %d", (int)in->mode, t->panel_hz, (int)t->thermal, in->gpu_temp_dC / 10,
+             in->batt_temp_dC / 10, in->batt_pct, in->on_battery | in->screen_off << 1);
+    if (!strcmp(now, last)) return;
+    strcpy(last, now);
     snprintf(tmp, sizeof tmp, "%s.tmp", kStateJson);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f,
-            "{\"mode\":\"%s\",\"panel_hz\":%d,\"thermal\":%d,\"gpu_temp_dC\":%d,"
+            "{\"mode\":\"%s\",\"panel_hz\":%d,\"thermal\":%d,\"gpu_temp_dC\":%d,\"batt_temp_dC\":%d,"
             "\"gpu_busy_pct\":%d,\"gpu_mhz\":%d,\"batt_pct\":%d,\"on_battery\":%s,"
             "\"screen_off\":%s,\"touch_ms\":%d,\"frame_pct\":%d,\"hold_ms\":%d}\n",
             pad7_mode_name(in->mode), t->panel_hz, (int)t->thermal,
             in->gpu_temp_dC == INT32_MIN ? -999 : in->gpu_temp_dC,
+            in->batt_temp_dC == INT32_MIN ? -999 : in->batt_temp_dC,
             in->gpu_busy_pct, in->gpu_mhz, in->batt_pct,
             in->on_battery ? "true" : "false", in->screen_off ? "true" : "false",
             t->touch_ms, t->frame_pct, t->hold_ms);
@@ -92,9 +133,10 @@ static void writeStateJson(const Pad7PerfInput *in, const Pad7PerfTarget *t) {
 }
 
 int main(int argc, char **argv) {
-    bool dryRun = false;
+    bool dryRun = false, once = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--dry-run") == 0) dryRun = true;
+        if (strcmp(argv[i], "--once") == 0) once = true;
     }
 
     signal(SIGTERM, onSignal);
@@ -103,7 +145,7 @@ int main(int argc, char **argv) {
 
     Pad7PerfState st;
     pad7_perf_init(&st);
-    int curHz = -1, curTouch = -1, curFrameMs = -1, curFramePct = -1, curHold = -1, curPlace = -1;
+    uint32_t screen = ~0u;
 
     while (gRunning) {
         Pad7PerfInput in = {0};
@@ -111,6 +153,7 @@ int main(int argc, char **argv) {
         in.gpu_busy_pct = -1;
         in.gpu_mhz = -1;
         in.batt_pct = -1;
+        in.batt_temp_dC = batteryTemperature();
         in.now_ms = nowMs();
         in.mode = readModeFile();
 
@@ -129,15 +172,28 @@ int main(int argc, char **argv) {
 
         const Pad7PerfTarget target = pad7_perf_step(&st, &in);
         if (!dryRun) {
-            writeIntIfChanged("kern.unixnu_sched_place", target.sched_place, &curPlace);
-            writeIntIfChanged("kern.unixnu_cpu_touch_ms", target.touch_ms, &curTouch);
-            writeIntIfChanged("kern.unixnu_cpu_frame_ms", target.frame_ms, &curFrameMs);
-            writeIntIfChanged("kern.unixnu_cpu_frame_pct", target.frame_pct, &curFramePct);
-            writeIntIfChanged("kern.unixnu_cpu_hold_ms", target.hold_ms, &curHold);
-            writeIntIfChanged("kern.unixnu_panel_hz", target.panel_hz, &curHz);
+            writeInt("kern.unixnu_sched_place", target.sched_place);
+            writeInt("kern.unixnu_cpu_touch_ms", target.touch_ms);
+            writeInt("kern.unixnu_cpu_frame_ms", target.frame_ms);
+            writeInt("kern.unixnu_cpu_frame_pct", target.frame_pct);
+            writeInt("kern.unixnu_cpu_hold_ms", target.hold_ms);
+            writeInt("kern.unixnu_panel_hz", target.panel_hz);
+            applyCct();
+        }
+        if (once) {
+            char gpu[16] = "?", batt[16] = "?";
+            if (in.gpu_temp_dC != INT32_MIN) snprintf(gpu, sizeof gpu, "%.1f", in.gpu_temp_dC / 10.0);
+            if (in.batt_temp_dC != INT32_MIN) snprintf(batt, sizeof batt, "%.1f", in.batt_temp_dC / 10.0);
+            printf("mode %s: %d Hz, heat tier %d (GPU %s C, battery %s C), idle %u s, screen %s, battery %d%% %s\n"
+                   "touch %d ms, drawing %d ms at %d%%, hold %d ms, placement %d%s\n",
+                   pad7_mode_name(in.mode), target.panel_hz, (int)target.thermal, gpu, batt, in.idle_sec,
+                   in.screen_off ? "off" : "on", in.batt_pct, in.on_battery ? "discharging" : "plugged in",
+                   target.touch_ms, target.frame_ms, target.frame_pct, target.hold_ms, target.sched_place, dryRun ? " (nothing written)" : "");
+            return 0;
         }
         writeStateJson(&in, &target);
-        sleep(in.screen_off ? 5 : 2);
+        // In the dark nothing here changes until the screen lights up, and then this wakes at once.
+        waitForScreen(&screen, in.screen_off ? 60000u : 2000u);
     }
     return 0;
 }

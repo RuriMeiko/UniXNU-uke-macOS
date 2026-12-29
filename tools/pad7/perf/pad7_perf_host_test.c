@@ -35,11 +35,11 @@ int main(void) {
     pad7_perf_init(&st);
     Pad7PerfInput in = {
         .gpu_temp_dC = 550, .gpu_busy_pct = 20, .gpu_mhz = 500,
-        .batt_pct = 80, .on_battery = true, .screen_off = false,
+        .batt_pct = 80, .batt_temp_dC = 330, .on_battery = true, .screen_off = false,
         .idle_sec = 0, .now_ms = 1000, .mode = PAD7_MODE_AUTO,
     };
     Pad7PerfTarget t = pad7_perf_step(&st, &in);
-    CHECK(t.panel_hz == 144 && t.thermal == PAD7_THERMAL_NORMAL && t.frame_pct == 75);
+    CHECK(t.panel_hz == 144 && t.thermal == PAD7_THERMAL_NORMAL && t.frame_pct == 75 && t.sched_place == 59);
 
     // Idle 5s but only 2s elapsed since last switch -> dwell holds 144 Hz (no flicker)
     in.idle_sec = 5; in.now_ms = 3000;
@@ -51,44 +51,57 @@ int main(void) {
     t = pad7_perf_step(&st, &in);
     CHECK(t.panel_hz == 120 && t.frame_pct == 60);
 
-    // 3. Thermal hysteresis: enter WARM at 68.0C, stay WARM at 65.0C, exit at 63.0C
-    in.idle_sec = 0; in.now_ms = 12000; in.gpu_temp_dC = 680;
-    t = pad7_perf_step(&st, &in);
-    CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 120 && t.frame_pct <= 55);
-
-    in.now_ms = 18000; in.gpu_temp_dC = 650;
-    t = pad7_perf_step(&st, &in);
-    CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 120);
-
-    in.now_ms = 24000; in.gpu_temp_dC = 630;
+    // 3. A GPU die at 70 C, as after any animation, changes nothing: the case is what counts
+    in.idle_sec = 0; in.now_ms = 12000; in.gpu_temp_dC = 700;
     t = pad7_perf_step(&st, &in);
     CHECK(t.thermal == PAD7_THERMAL_NORMAL && t.panel_hz == 144);
 
+    // Hysteresis on the battery: enter WARM at 40.0C, stay WARM at 39.0C, exit at 38.5C
+    in.now_ms = 18000; in.batt_temp_dC = 400;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 120 && t.frame_pct <= 55);
+
+    in.now_ms = 24000; in.batt_temp_dC = 390;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 120);
+
+    in.now_ms = 30000; in.batt_temp_dC = 385;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.thermal == PAD7_THERMAL_NORMAL && t.panel_hz == 144);
+
+    // One sensor that cannot be read leaves the decision to the other; without both the tier stays
+    CHECK(pad7_update_thermal(PAD7_THERMAL_NORMAL, INT32_MIN, 430) == PAD7_THERMAL_HOT);
+    CHECK(pad7_update_thermal(PAD7_THERMAL_NORMAL, 880, INT32_MIN) == PAD7_THERMAL_HOT);
+    CHECK(pad7_update_thermal(PAD7_THERMAL_WARM, INT32_MIN, INT32_MIN) == PAD7_THERMAL_WARM);
+    CHECK(pad7_update_thermal(PAD7_THERMAL_HOT, 500, 416) == PAD7_THERMAL_HOT);
+    CHECK(pad7_update_thermal(PAD7_THERMAL_HOT, 500, 415) == PAD7_THERMAL_WARM);
+    CHECK(pad7_update_thermal(PAD7_THERMAL_HOT, 500, 330) == PAD7_THERMAL_NORMAL);
+
     // 4. HOT safety override: even MAX mode drops to 120 Hz immediately (bypassing dwell!)
-    in.mode = PAD7_MODE_MAX; in.now_ms = 25000; in.gpu_temp_dC = 755;
+    in.mode = PAD7_MODE_MAX; in.now_ms = 31000; in.gpu_temp_dC = 885;
     t = pad7_perf_step(&st, &in);
     CHECK(t.thermal == PAD7_THERMAL_HOT && t.panel_hz == 120 && t.frame_pct == 35 && t.touch_ms == 80);
 
-    // Cooling down to 68.5C moves HOT -> WARM, then <=63.0C restores NORMAL -> 144 Hz in MAX
-    in.now_ms = 31000; in.gpu_temp_dC = 685;
+    // Cooling down to 79C moves HOT -> WARM, then <=74C restores NORMAL -> 144 Hz in MAX
+    in.now_ms = 36500; in.gpu_temp_dC = 790;
     t = pad7_perf_step(&st, &in);
     CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 144);
 
-    in.now_ms = 37000; in.gpu_temp_dC = 620;
+    in.now_ms = 42000; in.gpu_temp_dC = 620;
     t = pad7_perf_step(&st, &in);
     CHECK(t.thermal == PAD7_THERMAL_NORMAL && t.panel_hz == 144 && t.frame_pct == 85);
 
     // 5. Low battery <= 20% on battery caps AUTO to 120 Hz cool profile; plugging AC restores 144 Hz
-    in.mode = PAD7_MODE_AUTO; in.batt_pct = 18; in.on_battery = true; in.now_ms = 43000;
+    in.mode = PAD7_MODE_AUTO; in.batt_pct = 18; in.on_battery = true; in.now_ms = 48000;
     t = pad7_perf_step(&st, &in);
     CHECK(t.panel_hz == 120 && t.frame_pct == 45);
 
-    in.on_battery = false; in.now_ms = 49000;
+    in.on_battery = false; in.now_ms = 54000;
     t = pad7_perf_step(&st, &in);
     CHECK(t.panel_hz == 144);
 
     // 6. Screen off immediately drops boosts to floor
-    in.screen_off = true; in.now_ms = 50000;
+    in.screen_off = true; in.now_ms = 55000;
     t = pad7_perf_step(&st, &in);
     CHECK(t.panel_hz == 120 && t.touch_ms == 0 && t.frame_ms == 0 && t.frame_pct == 20 && t.hold_ms == 10);
 

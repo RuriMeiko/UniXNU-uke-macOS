@@ -29,6 +29,7 @@ typedef struct {
     int32_t gpu_busy_pct;    // 0..100, -1 if unavailable
     int32_t gpu_mhz;         // MHz, -1 if unavailable
     int32_t batt_pct;        // 0..100, -1 if unknown
+    int32_t batt_temp_dC;    // tenths of a degree C, INT32_MIN if unavailable
     bool on_battery;
     bool screen_off;
     uint32_t idle_sec;       // seconds since last HID user input
@@ -54,14 +55,21 @@ typedef struct {
 } Pad7PerfState;
 
 // Thermal thresholds in tenths of a degree C (with hysteresis so clocks never chatter).
+// The case is what a hand feels, and it follows the battery (the largest term of Xiaomi's own case estimate), not the GPU die: the die
+// passes 68 C within seconds of an animation and falls back as fast. So the battery decides, and the die only when it stays very hot.
 enum {
-    PAD7_TEMP_WARM_ENTER = 680,  // 68.0 C
-    PAD7_TEMP_WARM_EXIT  = 630,  // 63.0 C
-    PAD7_TEMP_HOT_ENTER  = 750,  // 75.0 C
-    PAD7_TEMP_HOT_EXIT   = 690,  // 69.0 C
+    PAD7_BATT_WARM_ENTER = 400,  // 40.0 C
+    PAD7_BATT_WARM_EXIT  = 385,
+    PAD7_BATT_HOT_ENTER  = 430,  // 43.0 C
+    PAD7_BATT_HOT_EXIT   = 415,
+    PAD7_TEMP_WARM_ENTER = 820,  // 82.0 C
+    PAD7_TEMP_WARM_EXIT  = 740,
+    PAD7_TEMP_HOT_ENTER  = 880,  // 88.0 C, before the kernel cuts the clocks by itself at 90
+    PAD7_TEMP_HOT_EXIT   = 800,
     PAD7_HZ_DWELL_MS     = 5000, // minimum ms between 120 <-> 144 switches
     PAD7_IDLE_DROP_SEC   = 4,    // drop 144 -> 120 after 4 s of no input in AUTO
     PAD7_LOW_BATT_PCT    = 20,
+    PAD7_SCHED_PLACE     = 59,   // kern.unixnu_sched_place: the core placement measured best (overview 76 fps against 65 with 3)
 };
 
 static inline void pad7_perf_init(Pad7PerfState *st) {
@@ -125,26 +133,24 @@ static inline const char *pad7_mode_name(Pad7PerfMode m) {
     }
 }
 
-static inline Pad7ThermalTier pad7_update_thermal(Pad7ThermalTier cur, int32_t temp_dC) {
-    if (temp_dC == INT32_MIN) return cur;
-    if (cur == PAD7_THERMAL_HOT) {
-        if (temp_dC <= PAD7_TEMP_WARM_EXIT) return PAD7_THERMAL_NORMAL;
-        if (temp_dC <= PAD7_TEMP_HOT_EXIT) return PAD7_THERMAL_WARM;
-        return PAD7_THERMAL_HOT;
-    }
-    if (cur == PAD7_THERMAL_WARM) {
-        if (temp_dC >= PAD7_TEMP_HOT_ENTER) return PAD7_THERMAL_HOT;
-        if (temp_dC <= PAD7_TEMP_WARM_EXIT) return PAD7_THERMAL_NORMAL;
-        return PAD7_THERMAL_WARM;
-    }
-    if (temp_dC >= PAD7_TEMP_HOT_ENTER) return PAD7_THERMAL_HOT;
-    if (temp_dC >= PAD7_TEMP_WARM_ENTER) return PAD7_THERMAL_WARM;
+// One sensor's tier from the tier in force: a tier is entered at its enter threshold and left at its exit threshold.
+static inline Pad7ThermalTier pad7_tier(Pad7ThermalTier cur, int32_t dC, int32_t warm_in, int32_t warm_out, int32_t hot_in, int32_t hot_out) {
+    if (dC == INT32_MIN) return PAD7_THERMAL_NORMAL;
+    if (dC >= hot_in || (cur == PAD7_THERMAL_HOT && dC > hot_out)) return PAD7_THERMAL_HOT;
+    if (dC >= warm_in || (cur >= PAD7_THERMAL_WARM && dC > warm_out)) return PAD7_THERMAL_WARM;
     return PAD7_THERMAL_NORMAL;
 }
 
+static inline Pad7ThermalTier pad7_update_thermal(Pad7ThermalTier cur, int32_t gpu_dC, int32_t batt_dC) {
+    if (gpu_dC == INT32_MIN && batt_dC == INT32_MIN) return cur;
+    const Pad7ThermalTier gpu = pad7_tier(cur, gpu_dC, PAD7_TEMP_WARM_ENTER, PAD7_TEMP_WARM_EXIT, PAD7_TEMP_HOT_ENTER, PAD7_TEMP_HOT_EXIT);
+    const Pad7ThermalTier batt = pad7_tier(cur, batt_dC, PAD7_BATT_WARM_ENTER, PAD7_BATT_WARM_EXIT, PAD7_BATT_HOT_ENTER, PAD7_BATT_HOT_EXIT);
+    return gpu > batt ? gpu : batt;
+}
+
 static inline Pad7PerfTarget pad7_perf_step(Pad7PerfState *st, const Pad7PerfInput *in) {
-    st->thermal = pad7_update_thermal(st->thermal, in->gpu_temp_dC);
-    Pad7PerfTarget out = {120, 220, 80, 65, 80, 3, st->thermal};
+    st->thermal = pad7_update_thermal(st->thermal, in->gpu_temp_dC, in->batt_temp_dC);
+    Pad7PerfTarget out = {120, 220, 80, 65, 80, PAD7_SCHED_PLACE, st->thermal};
 
     // Dark screen: drop boosts to floor so background ticks stay on E-cores and cool.
     if (in->screen_off) {

@@ -1,17 +1,33 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Pad7Control: lightweight native macOS menu bar Control Center tailored for Xiaomi Pad 7 (SM7675).
 // Shows live SoC/GPU temperature, refresh rate, and battery; controls performance mode, display ICC/CCT,
-// static wallpaper toggle, instant screen lock, and confirmed Fastboot reboot (for flashing or switching to Android slot A).
+// speaker tuning, static wallpaper toggle, instant screen lock, and confirmed Fastboot reboot (for flashing or switching to Android
+// slot A). Performance mode and color temperature are files of this user that pad7-perfd (root) reads: no password is asked for.
 //
 // Build on macOS: see tools/pad7/control/build.sh
 #import <Cocoa/Cocoa.h>
+#include <CoreAudio/CoreAudio.h>
 #include <dlfcn.h>
 #include <sys/sysctl.h>
 
 static NSString *const kPerfStatePath = @"/tmp/pad7_perf_state.json";
 static NSString *const kModeFilePath  = @"/var/db/pad7-tune/perf-mode";
 static NSString *const kTuneToolPath  = @"/usr/local/bin/pad7-tune.sh";
+static NSString *const kCctFilePath   = @"/var/db/pad7-tune/cct";
 static NSString *const kIccToolPath   = @"/usr/local/bin/pad7-set-icc";
+static NSString *const kWallToolPath  = @"/usr/local/bin/pad7-wallpaper";
+
+// The tuning of ShengAudio.driver, its device property 'udax' (hal/ShengAudioPlugIn.c), in the order of the menu.
+static NSString *const kSoundNames[] = {@"dynamic", @"movie", @"music", @"voice", @"off"};
+enum {kSounds = sizeof kSoundNames / sizeof kSoundNames[0]};
+static AudioObjectID speakerDevice(void) {
+    const AudioObjectPropertyAddress a = {kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    CFStringRef uid = CFSTR("ShengAudioDevice");
+    AudioObjectID device = kAudioObjectUnknown;
+    UInt32 size = sizeof device;
+    return AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof uid, &uid, &size, &device) ? kAudioObjectUnknown : device;
+}
+static const AudioObjectPropertyAddress kSoundProperty = {'udax', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
 
 static NSString *readSysctlString(const char *name) {
     char buf[256] = {0};
@@ -26,13 +42,14 @@ static int readSysctlInt(const char *name, int fallback) {
     return sysctlbyname(name, &v, &len, NULL, 0) == 0 ? v : fallback;
 }
 
-@interface Pad7ControlDelegate : NSObject <NSApplicationDelegate>
+@interface Pad7ControlDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property (strong) NSStatusItem *statusItem;
 @property (strong) NSMenuItem *telemetryItem;
 @property (strong) NSMenuItem *modeAutoItem;
 @property (strong) NSMenuItem *modeCoolItem;
 @property (strong) NSMenuItem *modeBalItem;
 @property (strong) NSMenuItem *modeMaxItem;
+@property (strong) NSArray<NSMenuItem *> *soundItems;
 @property (strong) NSTimer *timer;
 @end
 
@@ -40,10 +57,12 @@ static int readSysctlInt(const char *name, int fallback) {
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
-    self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableLength];
+    self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     self.statusItem.button.title = @"Pad7";
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Xiaomi Pad 7"];
+    menu.delegate = self;
+    menu.autoenablesItems = NO;
     self.telemetryItem = [[NSMenuItem alloc] initWithTitle:@"Đang đọc cảm biến..." action:nil keyEquivalent:@""];
     self.telemetryItem.enabled = NO;
     [menu addItem:self.telemetryItem];
@@ -61,17 +80,32 @@ static int readSysctlInt(const char *name, int fallback) {
     [menu addItem:[NSMenuItem separatorItem]];
 
     // Display color & eye comfort
-    NSMenuItem *colorHeader = [[NSMenuItem alloc] initWithTitle:@"Màu màn hình (Tianma 0a)" action:nil keyEquivalent:@""];
+    NSMenuItem *colorHeader = [[NSMenuItem alloc] initWithTitle:@"Màu màn hình" action:nil keyEquivalent:@""];
     colorHeader.enabled = NO;
     [menu addItem:colorHeader];
-    [self addItem:menu title:@"  Hồ sơ màu Tianma 0a (Chuẩn QDCM)" action:@selector(setColorTianma:)];
+    [self addItem:menu title:@"  Tấm nền Tianma (0a)" action:@selector(setColorTianma:)];
+    [self addItem:menu title:@"  Tấm nền CSOT (0b)" action:@selector(setColorCsot:)];
     [self addItem:menu title:@"  Display P3 mặc định của Apple" action:@selector(setColorP3:)];
     [self addItem:menu title:@"  Ánh sáng ấm ban đêm (5000K)" action:@selector(setCctWarm:)];
     [self addItem:menu title:@"  Ánh sáng tiêu chuẩn (6500K / Tắt lọc)" action:@selector(setCctNeutral:)];
     [menu addItem:[NSMenuItem separatorItem]];
 
+    // Speaker tuning
+    NSMenuItem *soundHeader = [[NSMenuItem alloc] initWithTitle:@"Âm thanh loa (tinh chỉnh của Xiaomi)" action:nil keyEquivalent:@""];
+    soundHeader.enabled = NO;
+    [menu addItem:soundHeader];
+    NSString *const soundTitles[] = {@"  Tự động", @"  Phim", @"  Nhạc", @"  Giọng nói", @"  Tắt tinh chỉnh"};
+    NSMutableArray *sounds = [NSMutableArray array];
+    for (int i = 0; i < kSounds; ++i) {
+        NSMenuItem *item = [self addItem:menu title:soundTitles[i] action:@selector(setSound:)];
+        item.tag = i;
+        [sounds addObject:item];
+    }
+    self.soundItems = sounds;
+    [menu addItem:[NSMenuItem separatorItem]];
+
     // Cooling & RAM helpers
-    [self addItem:menu title:@"Tạm dừng hình nền động (giảm nóng CPU)" action:@selector(pauseWallpaper:)];
+    [self addItem:menu title:@"Dùng hình nền tĩnh (giảm nóng CPU)" action:@selector(pauseWallpaper:)];
     [self addItem:menu title:@"Bật lại hình nền động" action:@selector(resumeWallpaper:)];
     [self addItem:menu title:@"Áp dụng tối ưu RAM 8 GB" action:@selector(applyLean8GB:)];
     [menu addItem:[NSMenuItem separatorItem]];
@@ -84,7 +118,8 @@ static int readSysctlInt(const char *name, int fallback) {
 
     self.statusItem.menu = menu;
     [self refreshTelemetry];
-    self.timer = [NSTimer scheduledTimerWithTimeInterval:3.0 target:self selector:@selector(refreshTelemetry) userInfo:nil repeats:YES];
+    self.timer = [NSTimer scheduledTimerWithTimeInterval:5.0 target:self selector:@selector(refreshTelemetry) userInfo:nil repeats:YES];
+    self.timer.tolerance = 2.0;
 }
 
 - (NSMenuItem *)addItem:(NSMenu *)menu title:(NSString *)title action:(SEL)sel {
@@ -114,12 +149,17 @@ static int readSysctlInt(const char *name, int fallback) {
     });
 }
 
+// In place: the file is this user's, its directory is not. pad7-perfd looks at it every two seconds.
+- (void)write:(NSString *)text to:(NSString *)path {
+    NSError *err = nil;
+    if ([text writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:&err]) return;
+    NSAlert *alert = [NSAlert alertWithError:err];
+    alert.informativeText = @"Cài lại bằng tools/pad7/control/install.sh để tạo tệp này.";
+    [alert runModal];
+}
 - (void)applyMode:(NSString *)mode {
-    NSString *cmd = [NSString stringWithFormat:
-        @"mkdir -p /var/db/pad7-tune && printf '%@\\n' > '%@' && ([ -x '%@' ] && '%@' profile '%@' || true)",
-        mode, kModeFilePath, kTuneToolPath, kTuneToolPath,
-        [mode isEqualToString:@"auto"] ? @"balanced" : mode];
-    [self runShell:cmd asAdmin:YES];
+    [self write:[mode stringByAppendingString:@"\n"] to:kModeFilePath];
+    [self performSelector:@selector(refreshTelemetry) withObject:nil afterDelay:2.5];
 }
 
 - (void)setModeAuto:(id)sender     { (void)sender; [self applyMode:@"auto"]; }
@@ -131,15 +171,39 @@ static int readSysctlInt(const char *name, int fallback) {
     (void)sender;
     [self runShell:[NSString stringWithFormat:@"'%@' set '/Library/ColorSync/Profiles/XiaomiPad7-Tianma-0a.icc'", kIccToolPath] asAdmin:NO];
 }
+- (void)setColorCsot:(id)sender {
+    (void)sender;
+    [self runShell:[NSString stringWithFormat:@"'%@' set '/Library/ColorSync/Profiles/XiaomiPad7-CSOT-0b.icc'", kIccToolPath] asAdmin:NO];
+}
 - (void)setColorP3:(id)sender {
     (void)sender;
     [self runShell:[NSString stringWithFormat:@"'%@' set '/System/Library/ColorSync/Profiles/Display P3.icc'", kIccToolPath] asAdmin:NO];
 }
-- (void)setCctWarm:(id)sender    { (void)sender; [self runShell:@"sysctl -w kern.unixnu_dpu9_cct=5000" asAdmin:YES]; }
-- (void)setCctNeutral:(id)sender { (void)sender; [self runShell:@"sysctl -w kern.unixnu_dpu9_cct=0" asAdmin:YES]; }
+- (void)setCctWarm:(id)sender    { (void)sender; [self write:@"5000\n" to:kCctFilePath]; }
+- (void)setCctNeutral:(id)sender { (void)sender; [self write:@"0\n" to:kCctFilePath]; }
 
-- (void)pauseWallpaper:(id)sender  { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' wallpaper static", kTuneToolPath] asAdmin:NO]; }
-- (void)resumeWallpaper:(id)sender { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' wallpaper dynamic", kTuneToolPath] asAdmin:NO]; }
+- (void)setSound:(NSMenuItem *)sender {
+    CFStringRef name = (__bridge CFStringRef)kSoundNames[sender.tag];
+    const OSStatus r = AudioObjectSetPropertyData(speakerDevice(), &kSoundProperty, 0, NULL, sizeof name, &name);
+    if (r) NSLog(@"Pad7Control: the speaker refused %@ (%d)", kSoundNames[sender.tag], (int)r);
+    [self refreshSound];
+}
+- (void)refreshSound {
+    CFStringRef now = NULL;
+    UInt32 size = sizeof now;
+    const AudioObjectID device = speakerDevice();
+    if (!device || AudioObjectGetPropertyData(device, &kSoundProperty, 0, NULL, &size, &now)) now = NULL;
+    for (NSMenuItem *item in self.soundItems) {
+        item.enabled = now != NULL;
+        item.state = now && [kSoundNames[item.tag] isEqualToString:(__bridge NSString *)now] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (now) CFRelease(now);
+}
+// The menu is about to be shown: only then is the sound asked for, and the text brought up to date.
+- (void)menuWillOpen:(NSMenu *)menu { (void)menu; [self refreshSound]; [self refreshTelemetry]; }
+
+- (void)pauseWallpaper:(id)sender  { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' static", kWallToolPath] asAdmin:NO]; }
+- (void)resumeWallpaper:(id)sender { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' dynamic", kWallToolPath] asAdmin:NO]; }
 - (void)applyLean8GB:(id)sender    { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' lean-8gb apply", kTuneToolPath] asAdmin:YES]; }
 
 - (void)lockAndBlank:(id)sender {
@@ -170,6 +234,7 @@ static int readSysctlInt(const char *name, int fallback) {
     NSInteger hz = readSysctlInt("kern.unixnu_panel_hz", 120);
     NSString *tempStr = @"--";
     NSInteger batt = -1;
+    NSString *body = @"";
 
     NSData *data = [NSData dataWithContentsOfFile:kPerfStatePath];
     if (data) {
@@ -179,7 +244,10 @@ static int readSysctlInt(const char *name, int fallback) {
             if ([j[@"panel_hz"] respondsToSelector:@selector(integerValue)]) hz = [j[@"panel_hz"] integerValue];
             if ([j[@"gpu_temp_dC"] respondsToSelector:@selector(integerValue)]) {
                 NSInteger dC = [j[@"gpu_temp_dC"] integerValue];
-                if (dC > -500) tempStr = [NSString stringWithFormat:@"%.1f°C", dC / 10.0];
+                if (dC > -500) tempStr = [NSString stringWithFormat:@"%.0f°C", dC / 10.0];
+            }
+            if ([j[@"batt_temp_dC"] respondsToSelector:@selector(integerValue)] && [j[@"batt_temp_dC"] integerValue] > -500) {
+                body = [NSString stringWithFormat:@" · Thân máy %.0f°C", [j[@"batt_temp_dC"] integerValue] / 10.0];
             }
             if ([j[@"batt_pct"] respondsToSelector:@selector(integerValue)]) batt = [j[@"batt_pct"] integerValue];
         }
@@ -193,9 +261,11 @@ static int readSysctlInt(const char *name, int fallback) {
         }
     }
 
-    self.statusItem.button.title = [NSString stringWithFormat:@"Pad7 %@ %ldHz", tempStr, (long)hz];
+    // The menu bar is drawn again only when the text differs.
+    NSString *title = [NSString stringWithFormat:@"%@ %ldHz", tempStr, (long)hz];
+    if (![self.statusItem.button.title isEqualToString:title]) self.statusItem.button.title = title;
     NSString *battText = batt >= 0 ? [NSString stringWithFormat:@" · Pin %ld%%", (long)batt] : @"";
-    self.telemetryItem.title = [NSString stringWithFormat:@"GPU %@ · %ld Hz · Chế độ: %@%@", tempStr, (long)hz, mode, battText];
+    self.telemetryItem.title = [NSString stringWithFormat:@"GPU %@%@ · %ld Hz%@", tempStr, body, (long)hz, battText];
 
     self.modeAutoItem.state = [mode isEqualToString:@"auto"] ? NSControlStateValueOn : NSControlStateValueOff;
     self.modeCoolItem.state = [mode isEqualToString:@"cool"] ? NSControlStateValueOn : NSControlStateValueOff;

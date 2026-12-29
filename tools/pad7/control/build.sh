@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build Pad7Control.app + pad7-perfd + pad7-set-icc on macOS (arm64, Xcode clang).
+# Build Pad7Control.app and the tools it uses on macOS (arm64, Xcode clang).
 set -eu
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PAD7=$(CDPATH= cd -- "$DIR/.." && pwd)
@@ -9,7 +9,7 @@ APP="$OUT/Pad7Control.app"
 mkdir -p "$APP/Contents/MacOS" "$OUT/bin"
 
 clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -fobjc-arc \
-  -o "$APP/Contents/MacOS/Pad7Control" "$DIR/Pad7Control.m" -framework Cocoa
+  -o "$APP/Contents/MacOS/Pad7Control" "$DIR/Pad7Control.m" -framework Cocoa -framework CoreAudio
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -35,4 +35,13 @@ clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -fobjc-arc \
   -framework Foundation -framework ApplicationServices -framework CoreGraphics
 codesign --force --sign - --identifier org.unixnu.pad7-set-icc "$OUT/bin/pad7-set-icc"
 
-echo "Built Pad7Control.app, pad7-perfd, pad7-set-icc in $OUT"
+clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -fobjc-arc \
+  -o "$OUT/bin/pad7-wallpaper" "$DIR/pad7-wallpaper.m" -framework AppKit
+codesign --force --sign - --identifier org.unixnu.pad7-wallpaper "$OUT/bin/pad7-wallpaper"
+
+clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra \
+  -o "$OUT/bin/pad7-sound" "$PAD7/audio-dsp/pad7-sound.c" \
+  -framework CoreAudio -framework AudioToolbox -framework CoreFoundation
+codesign --force --sign - --identifier org.unixnu.pad7-sound "$OUT/bin/pad7-sound"
+
+echo "Built Pad7Control.app, pad7-perfd, pad7-set-icc, pad7-wallpaper, pad7-sound in $OUT"
