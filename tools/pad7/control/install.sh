@@ -17,6 +17,24 @@ for t in pad7-wallpaper pad7-sound; do
   [ -x "$BUILD/bin/$t" ] || continue
   cp "$BUILD/bin/$t" /usr/local/bin/$t; chown root:wheel /usr/local/bin/$t; chmod 755 /usr/local/bin/$t
 done
+if [ -f "$PAD7/ux/pad7-touch-ux.sh" ]; then
+  # Its display override is not installed: the tablet starts at 1600x1068@2x = 3200x2136 by itself.
+  cp "$PAD7/ux/pad7-touch-ux.sh" /usr/local/bin/pad7-touch-ux.sh
+  chown root:wheel /usr/local/bin/pad7-touch-ux.sh; chmod 755 /usr/local/bin/pad7-touch-ux.sh
+fi
+# One tap for what needs root: exactly these commands of the root-owned tool, which sets its own PATH.
+mkdir -p /etc/sudoers.d
+SUDO_TMP=$(mktemp /tmp/pad7-sudoers.XXXXXX)
+cat > "$SUDO_TMP" <<'SUD'
+# Pad7Control.app: memory saver and restart into fastboot without a password
+%admin ALL=(root) NOPASSWD: /usr/local/bin/pad7-tune.sh lean-8gb apply, /usr/local/bin/pad7-tune.sh lean-8gb apply --deep, /usr/local/bin/pad7-tune.sh lean-8gb revert, /usr/local/bin/pad7-tune.sh fastboot --reboot
+SUD
+if visudo -cf "$SUDO_TMP" >/dev/null 2>&1; then
+  cp "$SUDO_TMP" /etc/sudoers.d/pad7-control
+  chown root:wheel /etc/sudoers.d/pad7-control
+  chmod 440 /etc/sudoers.d/pad7-control
+fi
+rm -f "$SUDO_TMP"
 # The two choices the menu bar app writes belong to the user at the screen; pad7-perfd checks what it reads from them.
 [ -f /var/db/pad7-tune/perf-mode ] || printf 'auto\n' > /var/db/pad7-tune/perf-mode
 [ -f /var/db/pad7-tune/cct ] || printf '0\n' > /var/db/pad7-tune/cct

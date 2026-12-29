@@ -10,6 +10,14 @@ static unsigned gChecks = 0;
     if (!(cond)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); exit(1); } \
 } while (0)
 
+// The tier in force after one reading, from the tiers the two sensors were in
+static Pad7ThermalTier tierAfter(Pad7ThermalTier gpu, Pad7ThermalTier batt, int32_t gpu_dC, int32_t batt_dC) {
+    Pad7PerfState st;
+    pad7_perf_init(&st);
+    st.gpu = gpu; st.batt = batt;
+    return pad7_update_thermal(&st, gpu_dC, batt_dC);
+}
+
 int main(void) {
     // 1. Parser tests (exact format emitted by package/UkeDpu9Sysctl.c)
     int32_t temp = 0, busy = 0, mhz = 0;
@@ -24,13 +32,16 @@ int main(void) {
     CHECK(temp == INT32_MIN && busy == 0 && mhz == 315);
 
     CHECK(!pad7_parse_gpu_dcvs("", &temp, &busy, &mhz));
+    CHECK(pad7_parse_panel_hz("line=477 state=0 last=0 clk=600000kHz") == 144);
+    CHECK(pad7_parse_panel_hz("line=572 state=0 last=0 clk=514000kHz") == 120);
+    CHECK(pad7_parse_panel_hz("line=999 state=2") == 0);
     CHECK(pad7_parse_mode("cool\n") == PAD7_MODE_COOL);
     CHECK(pad7_parse_mode("balanced") == PAD7_MODE_BALANCED);
     CHECK(pad7_parse_mode("max") == PAD7_MODE_MAX);
     CHECK(pad7_parse_mode("auto") == PAD7_MODE_AUTO);
     CHECK(pad7_parse_mode("unknown") == PAD7_MODE_AUTO);
 
-    // 2. AUTO mode: cool + active -> 144 Hz; idle >= 4s after dwell -> 120 Hz
+    // 2. AUTO mode: cool -> 144 Hz, and it stays there while the screen is lit
     Pad7PerfState st;
     pad7_perf_init(&st);
     Pad7PerfInput in = {
@@ -41,23 +52,22 @@ int main(void) {
     Pad7PerfTarget t = pad7_perf_step(&st, &in);
     CHECK(t.panel_hz == 144 && t.thermal == PAD7_THERMAL_NORMAL && t.frame_pct == 75 && t.sched_place == 59);
 
-    // Idle 5s but only 2s elapsed since last switch -> dwell holds 144 Hz (no flicker)
-    in.idle_sec = 5; in.now_ms = 3000;
+    // The first touch after a pause must find 144 Hz
+    in.idle_sec = 600; in.now_ms = 6500;
     t = pad7_perf_step(&st, &in);
-    CHECK(t.panel_hz == 144);
-
-    // After 5s dwell -> cleanly steps down to 120 Hz
-    in.now_ms = 6500;
-    t = pad7_perf_step(&st, &in);
-    CHECK(t.panel_hz == 120 && t.frame_pct == 60);
+    CHECK(t.panel_hz == 144 && t.frame_pct == 75);
 
     // 3. A GPU die at 70 C, as after any animation, changes nothing: the case is what counts
     in.idle_sec = 0; in.now_ms = 12000; in.gpu_temp_dC = 700;
     t = pad7_perf_step(&st, &in);
     CHECK(t.thermal == PAD7_THERMAL_NORMAL && t.panel_hz == 144);
 
-    // Hysteresis on the battery: enter WARM at 40.0C, stay WARM at 39.0C, exit at 38.5C
-    in.now_ms = 18000; in.batt_temp_dC = 400;
+    // Hysteresis on the battery: enter WARM at 40.0C, stay WARM at 39.0C, exit at 38.5C. The rate changes once in 5 s at most.
+    in.now_ms = 14000; in.batt_temp_dC = 400;
+    st.last_hz_change_ms = 12000;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 144);
+    in.now_ms = 18000;
     t = pad7_perf_step(&st, &in);
     CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 120 && t.frame_pct <= 55);
 
@@ -70,12 +80,16 @@ int main(void) {
     CHECK(t.thermal == PAD7_THERMAL_NORMAL && t.panel_hz == 144);
 
     // One sensor that cannot be read leaves the decision to the other; without both the tier stays
-    CHECK(pad7_update_thermal(PAD7_THERMAL_NORMAL, INT32_MIN, 430) == PAD7_THERMAL_HOT);
-    CHECK(pad7_update_thermal(PAD7_THERMAL_NORMAL, 880, INT32_MIN) == PAD7_THERMAL_HOT);
-    CHECK(pad7_update_thermal(PAD7_THERMAL_WARM, INT32_MIN, INT32_MIN) == PAD7_THERMAL_WARM);
-    CHECK(pad7_update_thermal(PAD7_THERMAL_HOT, 500, 416) == PAD7_THERMAL_HOT);
-    CHECK(pad7_update_thermal(PAD7_THERMAL_HOT, 500, 415) == PAD7_THERMAL_WARM);
-    CHECK(pad7_update_thermal(PAD7_THERMAL_HOT, 500, 330) == PAD7_THERMAL_NORMAL);
+    const Pad7ThermalTier N = PAD7_THERMAL_NORMAL, W = PAD7_THERMAL_WARM, H = PAD7_THERMAL_HOT;
+    CHECK(tierAfter(N, N, INT32_MIN, 430) == H);
+    CHECK(tierAfter(N, N, 880, INT32_MIN) == H);
+    CHECK(tierAfter(N, W, INT32_MIN, INT32_MIN) == W);
+    CHECK(tierAfter(N, H, 500, 416) == H);
+    CHECK(tierAfter(N, H, 500, 415) == W);
+    CHECK(tierAfter(N, H, 500, 330) == N);
+    // A hot die that has cooled down leaves a battery at 39 C where it was: never warm
+    CHECK(tierAfter(H, N, 700, 390) == N);
+    CHECK(tierAfter(H, W, 700, 390) == W);
 
     // 4. HOT safety override: even MAX mode drops to 120 Hz immediately (bypassing dwell!)
     in.mode = PAD7_MODE_MAX; in.now_ms = 31000; in.gpu_temp_dC = 885;

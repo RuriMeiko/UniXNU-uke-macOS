@@ -3,11 +3,15 @@
 # pad7-tune.sh: Reversible 8 GB RAM, thermal/smoothness profile, and live sysctl tool for Xiaomi Pad 7 (SM7675 / macOS 27).
 # Usage:
 #   pad7-tune.sh [--dry-run] status
+#   pad7-tune.sh [--dry-run] mode <auto|cool|balanced|max>
 #   pad7-tune.sh [--dry-run] profile <cool|balanced|max>
+#   pad7-tune.sh [--dry-run] cct <0|3000..8000>
 #   pad7-tune.sh [--dry-run] lean-8gb <apply|revert|status>
-#   pad7-tune.sh [--dry-run] wallpaper <static|dynamic>
+#   pad7-tune.sh [--dry-run] wallpaper <static [image-path]|dynamic>
 #   pad7-tune.sh [--dry-run] fastboot [--reboot]
 set -eu
+# Runs as root without a password (/etc/sudoers.d/pad7-control): the caller must not choose which commands it finds.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 
 DRY_RUN=0
 while [ $# -gt 0 ]; do
@@ -24,6 +28,13 @@ com.apple.spindump
 com.apple.ReportCrash.Root
 com.apple.SubmitDiagInfo
 com.apple.analyticsd
+"
+LEAN_USER_AGENTS="
+com.apple.photoanalysisd
+com.apple.mediaanalysisd
+com.apple.duetexpertd
+com.apple.suggestd
+com.apple.siriknowledged
 "
 
 run() {
@@ -125,8 +136,15 @@ cmd_profile() {
   fi
 }
 
+console_uid() {
+  if [ "$DRY_RUN" = "1" ]; then echo 501; return 0; fi
+  stat -f %u /dev/console 2>/dev/null || echo 0
+}
+
 cmd_lean_8gb() {
   act="${1:-status}"
+  deep=0
+  if [ "${2:-}" = "--deep" ]; then deep=1; fi
   case "$act" in
     apply)
       require_root
@@ -135,6 +153,15 @@ cmd_lean_8gb() {
         run launchctl disable "system/$d"
         run launchctl bootout "system/$d" || true
       done
+      if [ "$deep" = "1" ]; then
+        u_uid=$(console_uid)
+        if [ "$u_uid" -ge 500 ] 2>/dev/null; then
+          for a in $LEAN_USER_AGENTS; do
+            run launchctl disable "gui/$u_uid/$a"
+            run launchctl bootout "gui/$u_uid/$a" || true
+          done
+        fi
+      fi
       # Keep Spotlight from burning CPU indexing non-user system paths if mdutil exists
       run mdutil -i off /Volumes/AppCryptex || true
       if [ "$DRY_RUN" = "0" ]; then
@@ -150,6 +177,12 @@ cmd_lean_8gb() {
       for d in $LEAN_DAEMONS; do
         run launchctl enable "system/$d"
       done
+      u_uid=$(console_uid)
+      if [ "$u_uid" -ge 500 ] 2>/dev/null; then
+        for a in $LEAN_USER_AGENTS; do
+          run launchctl enable "gui/$u_uid/$a"
+        done
+      fi
       if [ "$DRY_RUN" = "0" ]; then
         rm -f "$STATE_DIR/lean-8gb.applied"
       else
@@ -178,15 +211,59 @@ cmd_lean_8gb() {
   esac
 }
 
+perfd_runs() { [ "$DRY_RUN" = "0" ] && launchctl print system/org.unixnu.pad7-perfd >/dev/null 2>&1; }
+# The file keeps its owner: the user at the screen, whose menu bar app writes it too.
+save_choice() {
+  if [ "$DRY_RUN" = "0" ]; then
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$2" > "$STATE_DIR/$1"
+    chmod 644 "$STATE_DIR/$1"
+  else
+    printf '[dry-run] write %s=%s to %s/%s\n' "$1" "$2" "$STATE_DIR" "$1"
+  fi
+}
+
+cmd_mode() {
+  mode="${1:-}"
+  case "$mode" in
+    auto|cool|balanced|max) ;;
+    *) echo "Usage: pad7-tune.sh mode <auto|cool|balanced|max>" >&2; exit 2 ;;
+  esac
+  require_root
+  save_choice perf-mode "$mode"
+  # pad7-perfd takes the choice up within two seconds; a profile set here would only fight with it.
+  if perfd_runs; then return 0; fi
+  if [ "$mode" = "auto" ]; then
+    cmd_profile balanced
+  else
+    cmd_profile "$mode"
+  fi
+}
+
+cmd_cct() {
+  k="${1:-}"
+  case "$k" in ''|*[!0-9]*) echo "Usage: pad7-tune.sh cct <0|3000..8000>" >&2; exit 2 ;; esac
+  if [ "$k" -ne 0 ] && { [ "$k" -lt 3000 ] || [ "$k" -gt 8000 ]; }; then
+    echo "pad7-tune: cct must be 0 (bypass) or 3000..8000 K" >&2
+    exit 2
+  fi
+  require_root
+  save_choice cct "$k"   # what pad7-perfd keeps the display at
+  set_sysctl kern.unixnu_dpu9_cct "$k"
+}
+
 cmd_wallpaper() {
   mode="${1:-}"
   case "$mode" in
     static|dynamic)
-      # A still picture saves ~4-5 CPU cores when HW video decode is off. macOS has no switch that pauses a moving wallpaper.
-      run /usr/local/bin/pad7-wallpaper "$mode"
+      # A still picture saves ~4-5 CPU cores when HW video decode is off. macOS has no switch that pauses a moving wallpaper, and
+      # System Events would ask for a permission; the tool sets the picture itself and keeps the earlier choice for "dynamic".
+      [ "$(id -u)" -ne 0 ] || [ "$DRY_RUN" = "1" ] || { echo "pad7-tune: wallpaper is the user's: run it without sudo" >&2; exit 1; }
+      shift
+      run /usr/local/bin/pad7-wallpaper "$mode" ${1:+"$1"}
       ;;
     *)
-      echo "Usage: pad7-tune.sh wallpaper <static|dynamic>" >&2
+      echo "Usage: pad7-tune.sh wallpaper <static [image-path]|dynamic>" >&2
       exit 2
       ;;
   esac
@@ -208,16 +285,18 @@ cmd="${1:-status}"
 if [ $# -gt 0 ]; then shift; fi
 case "$cmd" in
   status)    cmd_status "$@" ;;
+  mode)      cmd_mode "$@" ;;
   profile)   cmd_profile "$@" ;;
+  cct)       cmd_cct "$@" ;;
   lean-8gb)  cmd_lean_8gb "$@" ;;
   wallpaper) cmd_wallpaper "$@" ;;
   fastboot)  cmd_fastboot "$@" ;;
   -h|--help|help)
-    sed -n '3,10p' "$0"
+    sed -n '3,12p' "$0"
     ;;
   *)
     echo "Unknown command: $cmd" >&2
-    sed -n '3,10p' "$0" >&2
+    sed -n '3,12p' "$0" >&2
     exit 2
     ;;
 esac

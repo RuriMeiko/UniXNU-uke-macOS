@@ -7,11 +7,10 @@
 //
 // Build on macOS:
 //   clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -o pad7-perfd pad7-perfd.c \
-//     -framework CoreFoundation -framework IOKit -framework CoreGraphics
+//     -framework CoreFoundation -framework IOKit
 #include "pad7_perf_policy.h"
 
 #include <CoreFoundation/CoreFoundation.h>
-#include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
@@ -47,6 +46,16 @@ static int readIntSysctl(const char *name, int *out) {
 static void writeInt(const char *name, int value) {
     int now = 0;
     if (readIntSysctl(name, &now) == 0 && now != value) (void)sysctlbyname(name, NULL, NULL, &value, sizeof value);
+}
+
+// kern.unixnu_panel says which timing the panel runs; a kernel before daily28 answers kern.unixnu_panel_hz with the rate of the start.
+static void writePanelHz(int hz) {
+    char text[512] = {0};
+    size_t len = sizeof text - 1;
+    int now = 0;
+    if (sysctlbyname("kern.unixnu_panel", text, &len, NULL, 0) == 0) now = pad7_parse_panel_hz(text);
+    if (!now && readIntSysctl("kern.unixnu_panel_hz", &now) != 0) return;
+    if (now != hz) (void)sysctlbyname("kern.unixnu_panel_hz", NULL, NULL, &hz, sizeof hz);
 }
 
 // Until the screen goes dark or lights up, or ms have passed. *state is the kernel's word for it, bit 0 = dark.
@@ -86,6 +95,24 @@ static void readPower(bool *onBattery, int32_t *battPct) {
     }
     if (list) CFRelease(list);
     CFRelease(info);
+}
+
+// Pure IOKit HID idle time (nanoseconds -> seconds): works reliably in a root LaunchDaemon
+// without connecting to WindowServer/CoreGraphics.
+static uint32_t readHidIdleSeconds(void) {
+    io_registry_entry_t hid = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"));
+    if (!hid) return 0u;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(hid, CFSTR("HIDIdleTime"), kCFAllocatorDefault, 0);
+    IOObjectRelease(hid);
+    if (!prop) return 0u;
+    uint64_t ns = 0;
+    if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+        CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &ns);
+    } else if (CFGetTypeID(prop) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)prop) >= (CFIndex)sizeof(ns)) {
+        CFDataGetBytes((CFDataRef)prop, CFRangeMake(0, sizeof(ns)), (UInt8 *)&ns);
+    }
+    CFRelease(prop);
+    return (uint32_t)(ns / 1000000000ull);
 }
 
 static Pad7PerfMode readModeFile(void) {
@@ -167,8 +194,7 @@ int main(int argc, char **argv) {
         if (readIntSysctl("kern.unixnu_screen_off", &screenOff) == 0) in.screen_off = screenOff != 0;
         readPower(&in.on_battery, &in.batt_pct);
 
-        const double idle = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
-        in.idle_sec = idle > 0.0 ? (uint32_t)idle : 0u;
+        in.idle_sec = readHidIdleSeconds();
 
         const Pad7PerfTarget target = pad7_perf_step(&st, &in);
         if (!dryRun) {
@@ -177,7 +203,7 @@ int main(int argc, char **argv) {
             writeInt("kern.unixnu_cpu_frame_ms", target.frame_ms);
             writeInt("kern.unixnu_cpu_frame_pct", target.frame_pct);
             writeInt("kern.unixnu_cpu_hold_ms", target.hold_ms);
-            writeInt("kern.unixnu_panel_hz", target.panel_hz);
+            writePanelHz(target.panel_hz);
             applyCct();
         }
         if (once) {

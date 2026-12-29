@@ -6,8 +6,9 @@
 //   pad7-set-icc reset
 // Build on macOS:
 //   clang -arch arm64 -mmacosx-version-min=26.0 -O2 -Wall -Wextra -fobjc-arc \
-//     -o pad7-set-icc pad7-set-icc.m -framework Foundation -framework ApplicationServices -framework CoreGraphics
+//     -o pad7-set-icc pad7-set-icc.m -framework Foundation -framework ApplicationServices -framework ColorSync -framework CoreGraphics
 #import <ApplicationServices/ApplicationServices.h>
+#import <ColorSync/ColorSync.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #include <stdio.h>
@@ -25,9 +26,13 @@ static int showStatus(void) {
     if (!info) { printf("profile: (default)\n"); return 0; }
     CFDictionaryRef custom = CFDictionaryGetValue(info, kColorSyncCustomProfiles);
     CFDictionaryRef factory = CFDictionaryGetValue(info, kColorSyncFactoryProfiles);
-    CFURLRef cur = custom ? CFDictionaryGetValue(custom, CFSTR("1")) : NULL;
+    // The factory profiles name their default: "1" on this display. The custom ones are listed under that name.
+    CFTypeRef id = factory ? CFDictionaryGetValue(factory, kColorSyncDeviceDefaultProfileID) : NULL;
+    if (!id || CFGetTypeID(id) != CFStringGetTypeID()) id = CFSTR("1");
+    CFURLRef cur = custom ? CFDictionaryGetValue(custom, id) : NULL;
+    if (!cur && custom) cur = CFDictionaryGetValue(custom, kColorSyncDeviceDefaultProfileID);
     if (!cur && factory) {
-        CFDictionaryRef def = CFDictionaryGetValue(factory, CFSTR("1"));
+        CFDictionaryRef def = CFDictionaryGetValue(factory, id);
         if (def && CFGetTypeID(def) == CFDictionaryGetTypeID())
             cur = CFDictionaryGetValue(def, kColorSyncDeviceProfileURL);
     }

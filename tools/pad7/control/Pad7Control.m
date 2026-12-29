@@ -129,37 +129,53 @@ static int readSysctlInt(const char *name, int fallback) {
     return item;
 }
 
-- (void)runShell:(NSString *)cmd asAdmin:(BOOL)admin {
+// What needs root goes to pad7-tune.sh: without a password where control/install.sh allowed it (/etc/sudoers.d/pad7-control),
+// otherwise macOS asks for one.
+- (void)runTuneArgs:(NSArray<NSString *> *)args {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTask *fast = [[NSTask alloc] init];
+        fast.executableURL = [NSURL fileURLWithPath:@"/usr/bin/sudo"];
+        fast.arguments = [@[@"-n", kTuneToolPath] arrayByAddingObjectsFromArray:args];
+        NSError *err = nil;
+        BOOL ok = NO;
+        if ([fast launchAndReturnError:&err]) {
+            [fast waitUntilExit];
+            ok = (fast.terminationStatus == 0);
+        }
+        if (!ok) {
+            NSMutableString *cmd = [NSMutableString stringWithFormat:@"'%@'", kTuneToolPath];
+            for (NSString *a in args) [cmd appendFormat:@" '%@'", a];
+            NSString *escaped = [[cmd stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
+                                      stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+            NSTask *ask = [[NSTask alloc] init];
+            ask.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+            ask.arguments = @[@"-e", [NSString stringWithFormat:@"do shell script \"%@\" with administrator privileges", escaped]];
+            if ([ask launchAndReturnError:&err]) [ask waitUntilExit];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ [self refreshTelemetry]; });
+    });
+}
+- (void)runShell:(NSString *)cmd {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSTask *task = [[NSTask alloc] init];
-        if (admin) {
-            NSString *escaped = [cmd stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
-            escaped = [escaped stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
-            NSString *script = [NSString stringWithFormat:@"do shell script \"%@\" with administrator privileges", escaped];
-            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
-            task.arguments = @[@"-e", script];
-        } else {
-            task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
-            task.arguments = @[@"-c", cmd];
-        }
+        task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+        task.arguments = @[@"-c", cmd];
         NSError *err = nil;
-        [task launchAndReturnError:&err];
-        [task waitUntilExit];
+        if ([task launchAndReturnError:&err]) [task waitUntilExit];
         dispatch_async(dispatch_get_main_queue(), ^{ [self refreshTelemetry]; });
     });
 }
 
-// In place: the file is this user's, its directory is not. pad7-perfd looks at it every two seconds.
-- (void)write:(NSString *)text to:(NSString *)path {
-    NSError *err = nil;
-    if ([text writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:&err]) return;
-    NSAlert *alert = [NSAlert alertWithError:err];
-    alert.informativeText = @"Cài lại bằng tools/pad7/control/install.sh để tạo tệp này.";
-    [alert runModal];
+// In place: the file is this user's, its directory is not. pad7-perfd looks at it every two seconds. NO: not writable, ask the tool.
+- (BOOL)write:(NSString *)text to:(NSString *)path {
+    return [text writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:NULL];
 }
 - (void)applyMode:(NSString *)mode {
-    [self write:[mode stringByAppendingString:@"\n"] to:kModeFilePath];
+    if (![self write:[mode stringByAppendingString:@"\n"] to:kModeFilePath]) [self runTuneArgs:@[@"mode", mode]];
     [self performSelector:@selector(refreshTelemetry) withObject:nil afterDelay:2.5];
+}
+- (void)applyCct:(NSString *)kelvin {
+    if (![self write:[kelvin stringByAppendingString:@"\n"] to:kCctFilePath]) [self runTuneArgs:@[@"cct", kelvin]];
 }
 
 - (void)setModeAuto:(id)sender     { (void)sender; [self applyMode:@"auto"]; }
@@ -169,18 +185,18 @@ static int readSysctlInt(const char *name, int fallback) {
 
 - (void)setColorTianma:(id)sender {
     (void)sender;
-    [self runShell:[NSString stringWithFormat:@"'%@' set '/Library/ColorSync/Profiles/XiaomiPad7-Tianma-0a.icc'", kIccToolPath] asAdmin:NO];
+    [self runShell:[NSString stringWithFormat:@"'%@' set '/Library/ColorSync/Profiles/XiaomiPad7-Tianma-0a.icc'", kIccToolPath]];
 }
 - (void)setColorCsot:(id)sender {
     (void)sender;
-    [self runShell:[NSString stringWithFormat:@"'%@' set '/Library/ColorSync/Profiles/XiaomiPad7-CSOT-0b.icc'", kIccToolPath] asAdmin:NO];
+    [self runShell:[NSString stringWithFormat:@"'%@' set '/Library/ColorSync/Profiles/XiaomiPad7-CSOT-0b.icc'", kIccToolPath]];
 }
 - (void)setColorP3:(id)sender {
     (void)sender;
-    [self runShell:[NSString stringWithFormat:@"'%@' set '/System/Library/ColorSync/Profiles/Display P3.icc'", kIccToolPath] asAdmin:NO];
+    [self runShell:[NSString stringWithFormat:@"'%@' set '/System/Library/ColorSync/Profiles/Display P3.icc'", kIccToolPath]];
 }
-- (void)setCctWarm:(id)sender    { (void)sender; [self write:@"5000\n" to:kCctFilePath]; }
-- (void)setCctNeutral:(id)sender { (void)sender; [self write:@"0\n" to:kCctFilePath]; }
+- (void)setCctWarm:(id)sender    { (void)sender; [self applyCct:@"5000"]; }
+- (void)setCctNeutral:(id)sender { (void)sender; [self applyCct:@"0"]; }
 
 - (void)setSound:(NSMenuItem *)sender {
     CFStringRef name = (__bridge CFStringRef)kSoundNames[sender.tag];
@@ -202,16 +218,16 @@ static int readSysctlInt(const char *name, int fallback) {
 // The menu is about to be shown: only then is the sound asked for, and the text brought up to date.
 - (void)menuWillOpen:(NSMenu *)menu { (void)menu; [self refreshSound]; [self refreshTelemetry]; }
 
-- (void)pauseWallpaper:(id)sender  { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' static", kWallToolPath] asAdmin:NO]; }
-- (void)resumeWallpaper:(id)sender { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' dynamic", kWallToolPath] asAdmin:NO]; }
-- (void)applyLean8GB:(id)sender    { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' lean-8gb apply", kTuneToolPath] asAdmin:YES]; }
+- (void)pauseWallpaper:(id)sender  { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' static", kWallToolPath]]; }
+- (void)resumeWallpaper:(id)sender { (void)sender; [self runShell:[NSString stringWithFormat:@"'%@' dynamic", kWallToolPath]]; }
+- (void)applyLean8GB:(id)sender    { (void)sender; [self runTuneArgs:@[@"lean-8gb", @"apply"]]; }
 
 - (void)lockAndBlank:(id)sender {
     (void)sender;
     void *login = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_NOW);
     int (*lockFn)(void) = login ? (int (*)(void))dlsym(login, "SACLockScreenImmediate") : NULL;
     if (lockFn) lockFn();
-    [self runShell:@"/usr/bin/pmset displaysleepnow" asAdmin:NO];
+    [self runShell:@"/usr/bin/pmset displaysleepnow"];
 }
 
 - (void)rebootFastboot:(id)sender {
@@ -223,7 +239,7 @@ static int readSysctlInt(const char *name, int fallback) {
     [alert addButtonWithTitle:@"Hủy"];
     alert.alertStyle = NSAlertStyleWarning;
     if ([alert runModal] == NSAlertFirstButtonReturn) {
-        [self runShell:@"sysctl -w kern.unixnu_next_boot=1 && shutdown -r now" asAdmin:YES];
+        [self runTuneArgs:@[@"fastboot", @"--reboot"]];
     }
 }
 
@@ -252,6 +268,9 @@ static int readSysctlInt(const char *name, int fallback) {
             if ([j[@"batt_pct"] respondsToSelector:@selector(integerValue)]) batt = [j[@"batt_pct"] integerValue];
         }
     } else {
+        NSString *panel = readSysctlString("kern.unixnu_panel");
+        if (panel && [panel rangeOfString:@"line=477"].location != NSNotFound) hz = 144;
+        else if (panel && [panel rangeOfString:@"line=572"].location != NSNotFound) hz = 120;
         NSString *dcvs = readSysctlString("kern.unixnu_gpu_dcvs");
         NSRange r = dcvs ? [dcvs rangeOfString:@"temp="] : NSMakeRange(NSNotFound, 0);
         if (r.location != NSNotFound) {
