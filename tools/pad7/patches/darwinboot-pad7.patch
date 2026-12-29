@@ -1,0 +1,13 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index b5c52c2..e6f050e 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -24,7 +24,7 @@
+ #include "Lzma/DarwinBootLzma.h"
+ 
+ #define WINDOW_SIZE        SIZE_256MB
+-#define BLOCK_SIZE         SIZE_2MB
++#define BLOCK_SIZE         SIZE_32MB
+ // The largest kernel file read: the default window. A macOS kernel collection is about 137 MiB; the window check
+ // below still bounds the kernel with everything placed after it.
+ #define KERNEL_LIMIT       SIZE_256MB

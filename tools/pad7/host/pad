@@ -1,0 +1,7 @@
+#!/bin/bash
+# pad CMD: run on the tablet as ruri.  pad -r CMD: run as root (password from macos-login.json via stdin, never printed)
+# The USB cable first, then Wi-Fi.
+if [ -n "$PAD_HOST" ]; then H=$PAD_HOST; elif nc -z -w1 10.77.0.214 22 2>/dev/null; then H=10.77.0.214; else H=${PAD_WIFI:?}; fi
+if [ "$1" = -r ]; then shift
+ python3 -c 'import json,os;d=json.load(open(os.path.expanduser("~/.config/uke-pad7/macos-login.json")));print(d.get("password") or d.get("pass"))' | ssh "${O[@]}" ${PAD_USER:?}@$H "sudo -S -p '' /bin/sh -c $(printf %q "$1")"
+else ssh "${O[@]}" ${PAD_USER:?}@$H "$1"; fi
