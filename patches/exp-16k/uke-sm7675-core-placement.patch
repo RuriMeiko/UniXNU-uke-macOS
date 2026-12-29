@@ -1,0 +1,116 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -168,10 +168,29 @@
+ TUNABLE(int, max_poll_quanta, "poll", MAX_POLL_QUANTA);
+ TUNABLE(int, sheng_edge_prime_cpu, "edge-prime-cpu", -1);
+ 
++/*
++ * SM7675 core placement, switchable while running (kern.unixnu_sched_place):
++ *   1  an A520 leaves a queued thread to the A720/X4 that was already woken for it
++ *   2  utility and background threads use an idle A520 before waking a fast core
++ */
++#define UKE_PLACE_LEAVE 1
++#define UKE_PLACE_LOW   2
++#define UKE_SLOW_CPUS   0x07ULL
++#define UKE_FAST_CPUS   0xf8ULL
++unsigned int uke_sched_place = UKE_PLACE_LEAVE | UKE_PLACE_LOW;
++unsigned int uke_sched_left = 0;
++unsigned int uke_sched_low = 0;
++
+ static inline int
+-sched_pick_idle_cpu(processor_set_t pset, uint64_t map, int last_chosen, bool use_next)
++sched_pick_idle_cpu(processor_set_t pset, thread_t thread, uint64_t map, int last_chosen, bool use_next)
+ {
+ 	(void)pset;
++	if (sheng_edge_prime_cpu == 7 && (os_atomic_load(&uke_sched_place, relaxed) & UKE_PLACE_LOW) != 0 &&
++	    thread->base_pri < BASEPRI_DEFAULT && thread->sched_pri < BASEPRI_DEFAULT &&
++	    (map & UKE_SLOW_CPUS) != 0) {
++		os_atomic_inc(&uke_sched_low, relaxed);
++		return lsb_first(map & UKE_SLOW_CPUS);
++	}
+ 	if (sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64) {
+ 		if ((map & (1ULL << sheng_edge_prime_cpu)) != 0) {
+ 			return sheng_edge_prime_cpu;
+@@ -190,6 +209,28 @@
+ 	return lsb_first(map);
+ }
+ 
++/*
++ * All eight cores share one run queue, so an A520 that happens to reschedule takes a thread before the fast core chosen for
++ * it is awake. A DISPATCHING core has its wakeup on the way and no thread yet; when there are at least as many of those
++ * among the fast cores as queued threads, each queued thread has a fast core coming. Called with the pset locked.
++ */
++static inline bool
++uke_leave_to_faster_cpu(processor_set_t pset, processor_t processor)
++{
++	if (sheng_edge_prime_cpu != 7 || (os_atomic_load(&uke_sched_place, relaxed) & UKE_PLACE_LEAVE) == 0 ||
++	    processor->cpu_id >= 3 || bit_count(pset->node->pset_map) != 1 ||
++	    SCHED(processor_bound_count)(processor) != 0 || rt_runq_count(pset) != 0) {
++		return false;
++	}
++	const int queued = SCHED(processor_runq_count)(processor);
++	const uint64_t coming = pset->cpu_state_map[PROCESSOR_DISPATCHING] & pset->recommended_bitmask & UKE_FAST_CPUS;
++	if (queued <= 0 || queued > bit_count(coming)) {
++		return false;
++	}
++	os_atomic_inc(&uke_sched_left, relaxed);
++	return true;
++}
++
+ static inline bool
+ sheng_thread_should_upmigrate(processor_t processor, thread_t thread)
+ {
+@@ -2882,7 +2923,8 @@
+ 		processor->deadline = RT_DEADLINE_NONE;
+ 
+ 		/* No RT threads, so let's look at the regular threads. */
+-		if ((new_thread = SCHED(choose_thread)(processor, MINPRI, current_thread_can_keep_running ? thread : THREAD_NULL, *reason)) != THREAD_NULL) {
++		if (!uke_leave_to_faster_cpu(pset, processor) &&
++		    (new_thread = SCHED(choose_thread)(processor, MINPRI, current_thread_can_keep_running ? thread : THREAD_NULL, *reason)) != THREAD_NULL) {
+ 			if (new_thread != thread) {
+ 				/* Going to context-switch */
+ 				select_outcome = SELECT_NEW;
+@@ -5319,7 +5361,7 @@
+ 		/*
+ 		 * Look at the preferred cores first.
+ 		 */
+-		int cpuid = sched_pick_idle_cpu(pset, preferred_idle_map, pset->cpu_preferred_last_chosen, true);
++		int cpuid = sched_pick_idle_cpu(pset, thread, preferred_idle_map, pset->cpu_preferred_last_chosen, true);
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			pset->cpu_preferred_last_chosen = cpuid;
+@@ -5331,7 +5373,7 @@
+ 		 */
+ 		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+ 			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
+-			cpuid = sched_pick_idle_cpu(pset, non_avoided_idle_map, pset->cpu_preferred_last_chosen, true);
++			cpuid = sched_pick_idle_cpu(pset, thread, non_avoided_idle_map, pset->cpu_preferred_last_chosen, true);
+ 			if (cpuid >= 0) {
+ 				processor = processor_array[cpuid];
+ 				pset->cpu_preferred_last_chosen = cpuid;
+@@ -5342,7 +5384,7 @@
+ 		/*
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
+-		cpuid = sched_pick_idle_cpu(pset, idle_map, -1, false);
++		cpuid = sched_pick_idle_cpu(pset, thread, idle_map, -1, false);
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2821,6 +2821,12 @@
+ 
+ #endif /* (DEVELOPMENT || DEBUG) */
+ 
++/* SM7675 core placement: bit 0 A520 leaves work to a woken fast core, bit 1 background work prefers A520; and how often each applied */
++extern unsigned int uke_sched_place, uke_sched_left, uke_sched_low;
++SYSCTL_UINT(_kern, OID_AUTO, unixnu_sched_place, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &uke_sched_place, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, unixnu_sched_left, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &uke_sched_left, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, unixnu_sched_low, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &uke_sched_low, 0, "");
++
+ extern uint64_t sysctl_sched_recommended_cores;
+ SYSCTL_QUAD(_kern, OID_AUTO, sched_recommended_cores,
+     CTLFLAG_KERN | CTLFLAG_RD | CTLFLAG_LOCKED,
