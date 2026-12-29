@@ -1,0 +1,142 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -175,11 +175,17 @@
+  *   4  the X4 is for drawing: the compositor's threads take it from lesser work instead of settling for an A720, and
+  *      threads below the foreground app's priority wake on an A720 while one is idle
+  *   8  an A720 leaves a queued thread to the X4 that was already woken for it
++ *  16  short driver work (kernel threads above the compositor) wakes an idle A720, not the X4
++ *  32  an X4 going idle takes over the foreground thread that has been running longest on an A720
+  */
+ #define UKE_PLACE_LEAVE 1
+ #define UKE_PLACE_LOW   2
+ #define UKE_PLACE_PRIME 4
+ #define UKE_PLACE_X4    8
++#define UKE_PLACE_HELP  16
++#define UKE_PLACE_PULL  32
++#define UKE_HELPER_PRI  80      /* the compositor is fixed at 79 */
++#define UKE_PULL_NS     1000000 /* a thread that has run this long is worth moving */
+ #define UKE_PRIME_CPU   0x80ULL
+ #define UKE_FRAME_PRI   63      /* the compositor is fixed at 79; applications stay at 47 or below */
+ #define UKE_MID_CPUS    0x78ULL
+@@ -189,6 +195,16 @@
+ unsigned int uke_sched_left = 0;
+ unsigned int uke_sched_low = 0;
+ unsigned int uke_sched_prime = 0;
++unsigned int uke_sched_help = 0;
++unsigned int uke_sched_pull = 0;
++
++static inline bool
++uke_is_helper(thread_t thread)
++{
++	return sheng_edge_prime_cpu == 7 && (os_atomic_load(&uke_sched_place, relaxed) & UKE_PLACE_HELP) != 0 &&
++	       thread->sched_pri >= UKE_HELPER_PRI && thread->sched_pri < BASEPRI_RTQUEUES &&
++	       get_threadtask(thread) == kernel_task;
++}
+ 
+ static inline int
+ sched_pick_idle_cpu(processor_set_t pset, thread_t thread, uint64_t map, int last_chosen, bool use_next)
+@@ -205,6 +221,10 @@
+ 	    (map & UKE_MID_CPUS) != 0) {
+ 		map &= UKE_MID_CPUS;
+ 	}
++	if ((map & UKE_PRIME_CPU) != 0 && (map & UKE_MID_CPUS) != 0 && uke_is_helper(thread)) {
++		os_atomic_inc(&uke_sched_help, relaxed);
++		map &= UKE_MID_CPUS;
++	}
+ 	if (sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64) {
+ 		if ((map & (1ULL << sheng_edge_prime_cpu)) != 0) {
+ 			return sheng_edge_prime_cpu;
+@@ -273,6 +293,40 @@
+ 	return prime;
+ }
+ 
++/*
++ * For an X4 that has just been marked idle: the A720 whose foreground thread has been running longest, or PROCESSOR_NULL.
++ * Without this the thread stays there until its quantum ends. The A720 is only asked to look again; csw_check decides, and
++ * finds the X4 idle through sheng_thread_should_upmigrate(). Called with the pset locked.
++ */
++static inline processor_t
++uke_prime_pull(processor_set_t pset, processor_t processor)
++{
++	if (sheng_edge_prime_cpu != 7 || processor->cpu_id != 7 || processor->state != PROCESSOR_IDLE || !processor->is_recommended ||
++	    (os_atomic_load(&uke_sched_place, relaxed) & UKE_PLACE_PULL) == 0) {
++		return PROCESSOR_NULL;
++	}
++	uint64_t age = 0;
++	nanoseconds_to_absolutetime(UKE_PULL_NS, &age);
++	const uint64_t now = mach_absolute_time();
++	uint64_t map = pset->cpu_state_map[PROCESSOR_RUNNING] & pset->recommended_bitmask & UKE_MID_CPUS & ~pset->pending_AST_URGENT_cpu_mask;
++	processor_t best = PROCESSOR_NULL;
++	for (int cpuid = lsb_first(map); cpuid >= 0; cpuid = lsb_next(map, cpuid)) {
++		processor_t p = processor_array[cpuid];
++		const uint64_t since = p->last_dispatch;
++		if (p->current_pri < BASEPRI_DEFAULT || p->current_pri >= UKE_HELPER_PRI || since > now || now - since < age) {
++			continue;
++		}
++		if (best == PROCESSOR_NULL || p->current_pri > best->current_pri ||
++		    (p->current_pri == best->current_pri && since < best->last_dispatch)) {
++			best = p;
++		}
++	}
++	if (best != PROCESSOR_NULL) {
++		os_atomic_inc(&uke_sched_pull, relaxed);
++	}
++	return best;
++}
++
+ static inline bool
+ sheng_thread_should_upmigrate(processor_t processor, thread_t thread)
+ {
+@@ -287,7 +341,7 @@
+ 	if (thread->base_pri < BASEPRI_DEFAULT && thread->sched_pri < BASEPRI_DEFAULT) {
+ 		return false;
+ 	}
+-	if (processor->cpu_id == sheng_edge_prime_cpu) {
++	if (processor->cpu_id == sheng_edge_prime_cpu || (processor->cpu_id >= 3 && uke_is_helper(thread))) {
+ 		return false;
+ 	}
+ 	processor_t prime_proc = processor_array[sheng_edge_prime_cpu];
+@@ -3118,10 +3172,16 @@
+ 
+ 	clear_pending_AST_bits(pset, processor, select_outcome);
+ 
++	processor_t donor = uke_prime_pull(pset, processor);
++
+ 	/* Invoked with pset locked, returns with pset unlocked */
+ 	processor->next_idle_short = SCHED(processor_balance)(processor, pset);
+ 	/* pset lock is dropped */
+ 
++	if (donor != PROCESSOR_NULL) {
++		sched_ipi_perform(donor, SCHED_IPI_IMMEDIATE);
++	}
++
+ 	KTRC(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_THREAD_SELECT) | DBG_FUNC_END,
+ 	    (uintptr_t)thread_tid(processor->idle_thread), pset->pending_AST_URGENT_cpu_mask, loop_count, select_outcome);
+ 
+@@ -5316,7 +5376,10 @@
+ 					 * that needn't be avoided, don't continue running on the same core.
+ 					 */
+ 					bool prefer_faster_idle = false;
+-					if (sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64 &&
++					if (processor->cpu_id >= 3 && uke_is_helper(thread)) {
++						/* stay on an A720; leave the X4 when an A720 is idle */
++						prefer_faster_idle = processor->cpu_id == 7 && (idle_map & UKE_MID_CPUS) != 0;
++					} else if (sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64 &&
+ 					    (thread->base_pri >= BASEPRI_DEFAULT || thread->sched_pri >= BASEPRI_DEFAULT)) {
+ 						if (processor->cpu_id != sheng_edge_prime_cpu &&
+ 						    (idle_map & (1ULL << sheng_edge_prime_cpu)) != 0) {
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2829,6 +2829,10 @@
+ /* bit 2 of unixnu_sched_place: the X4 is kept for drawing; and how often the compositor took it */
+ extern unsigned int uke_sched_prime;
+ SYSCTL_UINT(_kern, OID_AUTO, unixnu_sched_prime, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &uke_sched_prime, 0, "");
++/* bits 4 and 5: driver work leaves the X4 alone, an idle X4 pulls a long-running thread; and how often each applied */
++extern unsigned int uke_sched_help, uke_sched_pull;
++SYSCTL_UINT(_kern, OID_AUTO, unixnu_sched_help, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &uke_sched_help, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, unixnu_sched_pull, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &uke_sched_pull, 0, "");
+ 
+ extern uint64_t sysctl_sched_recommended_cores;
+ SYSCTL_QUAD(_kern, OID_AUTO, sched_recommended_cores,

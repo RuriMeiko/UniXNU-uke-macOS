@@ -1,0 +1,52 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -174,15 +174,18 @@
+  *   2  utility and background threads use an idle A520 before waking a fast core
+  *   4  the X4 is for drawing: the compositor's threads take it from lesser work instead of settling for an A720, and
+  *      threads below the foreground app's priority wake on an A720 while one is idle
++ *   8  an A720 leaves a queued thread to the X4 that was already woken for it
+  */
+ #define UKE_PLACE_LEAVE 1
+ #define UKE_PLACE_LOW   2
+ #define UKE_PLACE_PRIME 4
++#define UKE_PLACE_X4    8
++#define UKE_PRIME_CPU   0x80ULL
+ #define UKE_FRAME_PRI   63      /* the compositor is fixed at 79; applications stay at 47 or below */
+ #define UKE_MID_CPUS    0x78ULL
+ #define UKE_SLOW_CPUS   0x07ULL
+ #define UKE_FAST_CPUS   0xf8ULL
+-unsigned int uke_sched_place = UKE_PLACE_LEAVE | UKE_PLACE_LOW;
++unsigned int uke_sched_place = UKE_PLACE_LEAVE | UKE_PLACE_LOW | UKE_PLACE_X4;
+ unsigned int uke_sched_left = 0;
+ unsigned int uke_sched_low = 0;
+ unsigned int uke_sched_prime = 0;
+@@ -221,20 +224,23 @@
+ }
+ 
+ /*
+- * All eight cores share one run queue, so an A520 that happens to reschedule takes a thread before the fast core chosen for
+- * it is awake. A DISPATCHING core has its wakeup on the way and no thread yet; when there are at least as many of those
++ * All eight cores share one run queue, so a slower core that happens to reschedule, or polls the queue on its way into idle,
++ * takes a thread before the fast core chosen for it is awake: a lone busy thread then swaps between two A720s and never
++ * reaches the idle X4. A DISPATCHING core has its wakeup on the way and no thread yet; when there are at least as many of those
+  * among the fast cores as queued threads, each queued thread has a fast core coming. Called with the pset locked.
+  */
+ static inline bool
+ uke_leave_to_faster_cpu(processor_set_t pset, processor_t processor)
+ {
+-	if (sheng_edge_prime_cpu != 7 || (os_atomic_load(&uke_sched_place, relaxed) & UKE_PLACE_LEAVE) == 0 ||
+-	    processor->cpu_id >= 3 || bit_count(pset->node->pset_map) != 1 ||
++	const unsigned int place = os_atomic_load(&uke_sched_place, relaxed);
++	const uint64_t faster = processor->cpu_id < 3 ? ((place & UKE_PLACE_LEAVE) != 0 ? UKE_FAST_CPUS : 0) :
++	    (processor->cpu_id < 7 && (place & UKE_PLACE_X4) != 0 ? UKE_PRIME_CPU : 0);
++	if (sheng_edge_prime_cpu != 7 || faster == 0 || bit_count(pset->node->pset_map) != 1 ||
+ 	    SCHED(processor_bound_count)(processor) != 0 || rt_runq_count(pset) != 0) {
+ 		return false;
+ 	}
+ 	const int queued = SCHED(processor_runq_count)(processor);
+-	const uint64_t coming = pset->cpu_state_map[PROCESSOR_DISPATCHING] & pset->recommended_bitmask & UKE_FAST_CPUS;
++	const uint64_t coming = pset->cpu_state_map[PROCESSOR_DISPATCHING] & pset->recommended_bitmask & faster;
+ 	if (queued <= 0 || queued > bit_count(coming)) {
+ 		return false;
+ 	}

@@ -280,3 +280,6 @@ zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 ../exp-16k/uke-sm7675-x4-scheduler.patch
 ../exp-16k/uke-sm7675-core-placement.patch
 ../exp-16k/uke-sm7675-prime-for-frames.patch
+../exp-16k/uke-sm7675-leave-for-prime.patch
+../exp-16k/uke-sm7675-flexible-prime.patch
+../exp-16k/uke-sm7675-pipeline-cores.patch

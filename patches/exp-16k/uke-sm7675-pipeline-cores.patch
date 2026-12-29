@@ -1,0 +1,87 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -177,6 +177,8 @@
+  *   8  an A720 leaves a queued thread to the X4 that was already woken for it
+  *  16  short driver work (kernel threads above the compositor) wakes an idle A720, not the X4
+  *  32  an X4 going idle takes over the foreground thread that has been running longest on an A720
++ *  64  the compositor's threads keep to three A720s and return to the one they ran on, leaving the X4 to applications (the
++ *      vendor's 144 Hz profile also uses cores 4-6)
+  */
+ #define UKE_PLACE_LEAVE 1
+ #define UKE_PLACE_LOW   2
+@@ -184,6 +186,8 @@
+ #define UKE_PLACE_X4    8
+ #define UKE_PLACE_HELP  16
+ #define UKE_PLACE_PULL  32
++#define UKE_PLACE_PIPE  64
++#define UKE_PIPE_CPUS   0x70ULL
+ #define UKE_HELPER_PRI  80      /* the compositor is fixed at 79 */
+ #define UKE_PULL_NS     1000000 /* a thread that has run this long is worth moving */
+ #define UKE_PRIME_CPU   0x80ULL
+@@ -197,6 +201,7 @@
+ unsigned int uke_sched_prime = 0;
+ unsigned int uke_sched_help = 0;
+ unsigned int uke_sched_pull = 0;
++unsigned int uke_sched_pipe = 0;
+ 
+ static inline bool
+ uke_is_helper(thread_t thread)
+@@ -206,6 +211,13 @@
+ 	       get_threadtask(thread) == kernel_task;
+ }
+ 
++static inline bool
++uke_is_pipeline(thread_t thread)
++{
++	return sheng_edge_prime_cpu == 7 && (os_atomic_load(&uke_sched_place, relaxed) & UKE_PLACE_PIPE) != 0 &&
++	       thread->sched_pri >= UKE_FRAME_PRI && thread->sched_pri < UKE_HELPER_PRI;
++}
++
+ static inline int
+ sched_pick_idle_cpu(processor_set_t pset, thread_t thread, uint64_t map, int last_chosen, bool use_next)
+ {
+@@ -221,6 +233,14 @@
+ 	    (map & UKE_MID_CPUS) != 0) {
+ 		map &= UKE_MID_CPUS;
+ 	}
++	if ((map & UKE_PIPE_CPUS) != 0 && uke_is_pipeline(thread)) {
++		const processor_t last = thread->last_processor;
++		os_atomic_inc(&uke_sched_pipe, relaxed);
++		if (last != PROCESSOR_NULL && (map & UKE_PIPE_CPUS & (1ULL << last->cpu_id)) != 0) {
++			return last->cpu_id;
++		}
++		return lsb_first(map & UKE_PIPE_CPUS);
++	}
+ 	if ((map & UKE_PRIME_CPU) != 0 && (map & UKE_MID_CPUS) != 0 && uke_is_helper(thread)) {
+ 		os_atomic_inc(&uke_sched_help, relaxed);
+ 		map &= UKE_MID_CPUS;
+@@ -313,7 +333,8 @@
+ 	for (int cpuid = lsb_first(map); cpuid >= 0; cpuid = lsb_next(map, cpuid)) {
+ 		processor_t p = processor_array[cpuid];
+ 		const uint64_t since = p->last_dispatch;
+-		if (p->current_pri < BASEPRI_DEFAULT || p->current_pri >= UKE_HELPER_PRI || since > now || now - since < age) {
++		const int limit = (os_atomic_load(&uke_sched_place, relaxed) & UKE_PLACE_PIPE) != 0 ? UKE_FRAME_PRI : UKE_HELPER_PRI;
++		if (p->current_pri < BASEPRI_DEFAULT || p->current_pri >= limit || since > now || now - since < age) {
+ 			continue;
+ 		}
+ 		if (best == PROCESSOR_NULL || p->current_pri > best->current_pri ||
+@@ -341,7 +362,8 @@
+ 	if (thread->base_pri < BASEPRI_DEFAULT && thread->sched_pri < BASEPRI_DEFAULT) {
+ 		return false;
+ 	}
+-	if (processor->cpu_id == sheng_edge_prime_cpu || (processor->cpu_id >= 3 && uke_is_helper(thread))) {
++	if (processor->cpu_id == sheng_edge_prime_cpu || (processor->cpu_id >= 3 && uke_is_helper(thread)) ||
++	    (bit_test(UKE_PIPE_CPUS, processor->cpu_id) && uke_is_pipeline(thread))) {
+ 		return false;
+ 	}
+ 	processor_t prime_proc = processor_array[sheng_edge_prime_cpu];
+@@ -5379,6 +5401,8 @@
+ 					if (processor->cpu_id >= 3 && uke_is_helper(thread)) {
+ 						/* stay on an A720; leave the X4 when an A720 is idle */
+ 						prefer_faster_idle = processor->cpu_id == 7 && (idle_map & UKE_MID_CPUS) != 0;
++					} else if (uke_is_pipeline(thread)) {
++						prefer_faster_idle = !bit_test(UKE_PIPE_CPUS, processor->cpu_id) && (idle_map & UKE_PIPE_CPUS) != 0;
+ 					} else if (sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64 &&
+ 					    (thread->base_pri >= BASEPRI_DEFAULT || thread->sched_pri >= BASEPRI_DEFAULT)) {
+ 						if (processor->cpu_id != sheng_edge_prime_cpu &&
