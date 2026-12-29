@@ -1042,6 +1042,10 @@ kernel_args = [
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
   "dyld_shared_cache_arm64e.15,63b7ca8,68008052,28008052",
+  # CoreUI CUICreateDisplayShapeAndComputeCornerRadius: no part=9 (Dynamic Island). This panel has no cutout; the four rounded
+  # corners stay. From the OPPO Pad Mini port (same 26C5035r cache; original bytes checked on the tablet).
+  "dyld_shared_cache_arm64e.03,6fcd28c,3f270071,3f230071",
+  "dyld_shared_cache_arm64e.03,6fcd7b4,400900b4,4a000014",
 ]
 
 [payload.adt]
