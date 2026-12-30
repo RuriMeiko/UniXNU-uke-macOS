@@ -104,8 +104,9 @@ def main() -> None:
         sched_c.write_text(sc, encoding='utf-8')
         print('Patched mesa src/freedreno/ir3/ir3_sched.c', flush=True)
 
-    # 2. Configure & build 11 Mesa static libraries
-    flags = ['-target', TARGET_TRIPLE, '-isysroot', str(sdk), '-fstack-protector-strong']
+    # 2. Configure & build 11 Mesa static libraries (SM7675 native ISA + -O3 release!)
+    sm7675_isa = ['-O3', '-march=armv8.5-a+fp16+dotprod+rcpc+lse+flagm']
+    flags = ['-target', TARGET_TRIPLE, '-isysroot', str(sdk), *sm7675_isa, '-fstack-protector-strong']
     cross = mesa_build.with_suffix('.cross')
     cross.parent.mkdir(parents=True, exist_ok=True)
     cross.write_text(
@@ -121,7 +122,7 @@ def main() -> None:
     if not (mesa_build / 'build.ninja').exists():
         run(
             meson, 'setup', mesa_build, mesa_src, '--wrap-mode=nodownload',
-            '--cross-file', cross, '-Db_ndebug=true',
+            '--cross-file', cross, '--buildtype=release', '-Doptimization=3', '-Db_ndebug=true',
             '-Dgallium-drivers=', '-Dvulkan-drivers=freedreno', '-Dfreedreno-kmds=kgsl', '-Dtools=freedreno',
             '-Dplatforms=macos', '-Dglx=disabled', '-Degl=disabled', '-Dgbm=disabled',
             '-Dopengl=false', '-Dgles1=disabled', '-Dgles2=disabled', '-Dllvm=disabled',
@@ -131,7 +132,7 @@ def main() -> None:
     run(ninja, '-C', mesa_build, *(f'src/{name}' for name in MESA_LIBS))
     libs = [mesa_build / 'src' / name for name in MESA_LIBS]
 
-    # 3. Compile NativeMetal C++ & ObjC++ sources
+    # 3. Compile NativeMetal C++ & ObjC++ sources (SM7675 native ISA + -O3 + ThinLTO)
     output.mkdir(parents=True, exist_ok=True)
     bundle = output / f'{BUNDLE}.bundle'
     contents = bundle / 'Contents'
@@ -144,7 +145,8 @@ def main() -> None:
     pm4 = source / 'cpp/pm4-a740'
     frontend = source / 'objc' / BUNDLE
     target = ['-target', TARGET_TRIPLE]
-    base = [*target, '-isysroot', str(sdk), '-O2', '-fstack-protector-strong']
+    base_nolto = [*target, '-isysroot', str(sdk), *sm7675_isa, '-fstack-protector-strong']
+    base = [*base_nolto, '-flto=thin']
     local_includes = [
         '-I', source / 'schema/include', '-I', compiler / 'include', '-I', pm4 / 'include',
         '-I', pm4 / 'third_party/mesa-registers/generated',
@@ -178,17 +180,21 @@ def main() -> None:
         objects = list(ex.map(compile_source, files))
 
     boundary = output / 'RustPacBoundary.o'
-    run(clang, *base, '-std=c11', '-c', frontend / 'RustPacBoundary.c', '-o', boundary)
+    run(clang, *base_nolto, '-std=c11', '-c', frontend / 'RustPacBoundary.c', '-o', boundary)
 
-    # 4. Build Rust native-metal-v2-ffi staticlib for arm64e-apple-darwin
+    # 4. Build Rust native-metal-v2-ffi staticlib for arm64e-apple-darwin (SM7675 target features + opt-level=3)
     target_dir = output / 'cargo'
+    rust_flags = '-C opt-level=3 -C target-feature=+lse,+dotprod,+fp16,+rcpc,+flagm,+sb,+ssbs'
+    if os.environ.get('RUSTFLAGS'):
+        rust_flags = os.environ['RUSTFLAGS'] + ' ' + rust_flags
     rust_env = dict(
         os.environ,
         RUSTC_BOOTSTRAP='1',
+        RUSTFLAGS=rust_flags,
         MACOSX_DEPLOYMENT_TARGET='15.0',
         SDKROOT=str(sdk),
         CC_arm64e_apple_darwin=clang,
-        CFLAGS_arm64e_apple_darwin=f'-target {TARGET_TRIPLE} -isysroot {sdk}',
+        CFLAGS_arm64e_apple_darwin=f'-target {TARGET_TRIPLE} -isysroot {sdk} -O3 -march=armv8.5-a+fp16+dotprod+rcpc+lse+flagm',
         AR_arm64e_apple_darwin=ar,
     )
     run(
@@ -201,12 +207,14 @@ def main() -> None:
     renames = [f'--redefine-sym=_{s}=_nmb_pac_{s.lstrip("_")}' for s in PAC_SYMBOLS]
     run(objcopy, *renames, raw_archive, archive)
 
-    # 5. Link arm64e Mach-O bundle with native Apple ld
+    # 5. Link arm64e Mach-O bundle with native Apple ld (ThinLTO cache for C++/ObjC++)
     executable = macos_dir / BUNDLE
     linkmap = output / f'{BUNDLE}.map'
+    lto_cache = output / 'lto-cache'
+    lto_cache.mkdir(parents=True, exist_ok=True)
     iogpu = ('-framework', 'IOGPU') if (sdk / 'System/Library/PrivateFrameworks/IOGPU.framework').exists() else ()
     run(
-        clangxx, *target, '-isysroot', str(sdk), '-bundle',
+        clangxx, *target, '-isysroot', str(sdk), '-flto=thin', f'-Wl,-cache_path_lto,{lto_cache}', '-bundle',
         *objects, boundary, archive, *libs,
         '-Wl,-dead_strip', '-Wl,-fixup_chains', f'-Wl,-map,{linkmap}', '-lobjc', '-lz',
         '-F', sdk / 'System/Library/PrivateFrameworks',
