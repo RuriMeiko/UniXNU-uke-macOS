@@ -211,11 +211,12 @@ static inline Pad7PerfTarget pad7_perf_step(Pad7PerfState *st, const Pad7PerfInp
         break;
     case PAD7_MODE_AUTO:
     default:
-        // AUTO: 144 Hz + full SM7675 burst while cool (snappy app launches, drops to idle in <0.5 s);
-        // 120 Hz + eco when warm or on low battery.
+        // AUTO: 144 Hz + full SM7675 burst on touch (350ms), while keeping non-touch frame floor
+        // lean (55ms @ 55%, 75ms hold) so Dynamic Aerial wallpaper / video does not pin A720/X4
+        // at 2.6-2.8 GHz or trip GPU thermal caps (therm_caps).
         if (st->thermal == PAD7_THERMAL_NORMAL && !low_batt) {
             want_hz = 144;
-            out.touch_ms = 550; out.frame_ms = 180; out.frame_pct = 85; out.hold_ms = 250;
+            out.touch_ms = 350; out.frame_ms = 55; out.frame_pct = 55; out.hold_ms = 75;
             out.cpu_cap_pct = 100; out.cpu_eco = 0; out.gpu_eco = 0;
         } else if (low_batt) {
             want_hz = 120;
