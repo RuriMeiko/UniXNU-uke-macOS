@@ -119,7 +119,7 @@ cmd_enable() {
     chmod 600 "$BACKUP_DIR"/*.plist
   fi
 
-  run "$SUPPORT_DIR/opd-unlock-ctl" enable
+  run "$SUPPORT_DIR/opd-unlock-ctl" enable-authdb
   echo "OPDUnlock enabled. Emergency rollback over SSH: sudo pad7-unlock.sh rollback"
 }
 
