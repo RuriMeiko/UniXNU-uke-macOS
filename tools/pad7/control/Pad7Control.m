@@ -225,8 +225,13 @@ static int readSysctlInt(const char *name, int fallback) {
 - (void)lockAndBlank:(id)sender {
     (void)sender;
     void *login = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_NOW);
-    int (*lockFn)(void) = login ? (int (*)(void))dlsym(login, "SACLockScreenImmediate") : NULL;
-    if (lockFn) lockFn();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL useOpd = [fm fileExistsAtPath:@"/Library/Application Support/org.unixnu.OPDUnlock/vault.json"] &&
+                  [fm fileExistsAtPath:@"/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle"];
+    int (*fn)(void) = NULL;
+    if (login && useOpd) fn = (int (*)(void))dlsym(login, "SACSwitchToLoginWindow");
+    if (login && !fn) fn = (int (*)(void))dlsym(login, "SACLockScreenImmediate");
+    if (fn) fn();
     [self runShell:@"/usr/bin/pmset displaysleepnow"];
 }
 

@@ -70,6 +70,8 @@ cmd_install() {
 
   run launchctl bootout "system/$DAEMON_LABEL" || true
   run mkdir -p "$SUPPORT_DIR" "$BACKUP_DIR" "$PLUGIN_DIR"
+  run chmod 755 "$SUPPORT_DIR"
+  run chmod 700 "$BACKUP_DIR"
   run cp "$src/opd-unlockd" "$src/opd-unlock-ctl" "$src/restore_authdb.sh" "$SUPPORT_DIR/"
   run chmod 755 "$SUPPORT_DIR/opd-unlockd" "$SUPPORT_DIR/opd-unlock-ctl" "$SUPPORT_DIR/restore_authdb.sh"
   run chown root:wheel "$SUPPORT_DIR/opd-unlockd" "$SUPPORT_DIR/opd-unlock-ctl" "$SUPPORT_DIR/restore_authdb.sh"

@@ -73,9 +73,20 @@ static int run(char *const argv[]) {
 }
 
 // Locks the session of whoever is at the screen; must run inside that session (uke-screend -L, below).
+// When OPPO OPDUnlock is installed and configured (vault.json + plugin present), use SACSwitchToLoginWindow
+// so macOS invokes system.login.console (OPDUnlockPlugin:pin) instead of the stock screensaver lock UI.
 static int lockHere(void) {
     void *login = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_NOW);
-    int (*lock)(void) = login ? (int (*)(void))dlsym(login, "SACLockScreenImmediate") : NULL;
+    if (!login) return 1;
+    struct stat st;
+    const int useOpd =
+        stat("/Library/Application Support/org.unixnu.OPDUnlock/vault.json", &st) == 0 &&
+        stat("/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle", &st) == 0;
+    if (useOpd) {
+        int (*sw)(void) = (int (*)(void))dlsym(login, "SACSwitchToLoginWindow");
+        if (sw) return sw();
+    }
+    int (*lock)(void) = (int (*)(void))dlsym(login, "SACLockScreenImmediate");
     return lock ? lock() : 1;
 }
 
