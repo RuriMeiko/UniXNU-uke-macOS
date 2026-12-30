@@ -40,6 +40,50 @@ require_root() {
   fi
 }
 
+# What apply may change, and what was there before it first did: "domain key type value", or "domain key absent". reset puts these back.
+SAVED="$HOME/Library/Application Support/Pad7Control/touch-ux.before"
+touched_keys() {
+  cat <<'KEYS'
+-g NSTableViewDefaultSizeMode
+-g NSWindowResizeTime
+com.apple.dock expose-animation-duration
+com.apple.dock tilesize
+com.apple.dock autohide
+com.apple.dock autohide-delay
+com.apple.dock autohide-time-modifier
+com.apple.AppleMultitouchTrackpad Clicking
+com.apple.driver.AppleBluetoothMultitouch.trackpad Clicking
+com.apple.WindowManager GloballyEnabled
+KEYS
+}
+
+save_before() {
+  if [ "$DRY_RUN" = "1" ]; then printf '[dry-run] keep the present settings in %s\n' "$SAVED"; return 0; fi
+  if [ -f "$SAVED" ]; then return 0; fi
+  mkdir -p "$(dirname "$SAVED")"
+  touched_keys | while read -r domain key; do
+    if value=$(defaults read "$domain" "$key" 2>/dev/null); then
+      printf '%s %s %s %s\n' "$domain" "$key" "$(defaults read-type "$domain" "$key" | sed 's/^Type is //')" "$value"
+    else
+      printf '%s %s absent\n' "$domain" "$key"
+    fi
+  done > "$SAVED.new"
+  mv "$SAVED.new" "$SAVED"
+}
+
+restore_before() {
+  while read -r domain key type value; do
+    case "$type" in
+      absent)  defaults delete "$domain" "$key" 2>/dev/null || true ;;
+      boolean) defaults write "$domain" "$key" -bool "$([ "$value" = 0 ] && echo false || echo true)" ;;
+      integer) defaults write "$domain" "$key" -int "$value" ;;
+      float)   defaults write "$domain" "$key" -float "$value" ;;
+      *)       defaults write "$domain" "$key" -string "$value" ;;
+    esac
+  done < "$SAVED"
+  rm -f "$SAVED"
+}
+
 cmd_status() {
   if [ "$DRY_RUN" = "1" ]; then
     printf '[dry-run] status: checking Pad 7 11.2" Touch UX & HiDPI override\n'
@@ -69,6 +113,7 @@ cmd_apply() {
     esac
   done
   case "$dock_size" in ''|*[!0-9]*) echo "Invalid dock size: $dock_size" >&2; exit 2 ;; esac
+  save_before
 
   # Touch-friendly Finder/Settings sidebar (3 = Large)
   run defaults write -g NSTableViewDefaultSizeMode -int 3
@@ -91,6 +136,11 @@ cmd_apply() {
 }
 
 cmd_reset() {
+  if [ "$DRY_RUN" = "0" ] && [ -f "$SAVED" ]; then
+    restore_before
+    killall Dock || true
+    return 0
+  fi
   run defaults delete -g NSTableViewDefaultSizeMode || true
   run defaults delete -g NSWindowResizeTime || true
   run defaults delete com.apple.dock expose-animation-duration || true

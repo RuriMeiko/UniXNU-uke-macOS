@@ -52,6 +52,8 @@ extern "C" {uint32_t native_backlight_signal[2][4];}
 extern "C" {volatile uint32_t native_backlight_irq_wait_us[2][2];}
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
+extern "C" bool uke_screen_is_off(void) __attribute__((weak_import));
+extern "C" int uke_screen_set_off(bool off) __attribute__((weak_import));
 
 namespace {
 constexpr uint64_t kGcc = 0x100000, kSeA = 0xa80000, kSeB = 0x890000;
@@ -571,6 +573,13 @@ class ShengBacklight : public IOService {
 
         // CoreBrightness owns the fade and the wake level. A zero target
         // disables the outputs while keeping the hardware brightness code.
+        // If macOS/CoreBrightness turns the panel back on while uke_screen_off is
+        // still set (e.g. after wake/boot before uke-screend updates), clear it so
+        // touch never stays paused on a lit screen.
+        if (goal > 0 && !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) &&
+            uke_screen_is_off && uke_screen_set_off && uke_screen_is_off()) {
+            uke_screen_set_off(false);
+        }
         self->beginFade(goal, (uint32_t)request & 0xffff);
         if (goal && goal != self->reportedLevel) {
             self->reportedLevel = goal;
@@ -1046,6 +1055,9 @@ extern "C" void uke_backlight_power_unblank(void) {
     if (!saved) saved = __atomic_load_n(&gLidSavedLevel, __ATOMIC_ACQUIRE);
     if (!saved && native_backlight_stats[3] > 0) saved = (uint32_t)native_backlight_stats[3];
     if (saved) owner->setBrightnessGoal(saved, 0);
+    if (uke_screen_is_off && uke_screen_set_off && uke_screen_is_off()) {
+        uke_screen_set_off(false);
+    }
     if (IOTimerEventSource *timer = __atomic_load_n(&gSleepRequestTimer, __ATOMIC_ACQUIRE))
         timer->setTimeoutUS(1);
     IOLog("UKE BL: power key unblank saved=%u was_asleep=%u\n", saved, wasAsleep);

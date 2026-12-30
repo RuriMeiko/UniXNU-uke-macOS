@@ -1186,6 +1186,7 @@ static uint64_t hostDmaAddress (const void *va)
 }
 extern "C" void native_ufs_set_zero_copy (int on) { gZeroCopy = on != 0; }
 extern "C" void native_ufs_set_spin (uint32_t us) { gSpinUs = us; }
+extern "C" uint32_t native_ufs_get_spin (void) { return gSpinUs; }
 // Stage-1 36-bit 1 GiB WB-IS identity map + 3-round read-only LBA 1 silicon data-path coherence probe.
 // Under bare SMMU bypass (CB_SCTLR=0, CBAR=0x10000), SM8550 UFS stream 0x60 does not snoop CPU caches.
 // Enabling Stage-1 1 GiB WB-IS blocks (MAIR0=0xff, SH=IS, CBAR=0x1f300) matches Linux arm-smmu for
@@ -1195,7 +1196,32 @@ extern "C" void native_ufs_set_spin (uint32_t us) { gSpinUs = us; }
 static volatile int32_t gUfsCoherentProbed = 0;
 static volatile uint32_t gUfsCoherentFsr = 0;
 static uint32_t gUfsSmmuBank = 0xffffffffU;
-static IOBufferMemoryDescriptor *gUfsSmmuTable = nullptr;
+static IOBufferMemoryDescriptor *gUfsSmmuTable = nullptr, *gUfsProbePage = nullptr;
+static uint8_t *gUfsProbeRef = nullptr;
+
+static IOBufferMemoryDescriptor *ufsOnePage (uint64_t *phys)
+{
+  IOBufferMemoryDescriptor *page = IOBufferMemoryDescriptor::inTaskWithOptions (
+    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+    static_cast<IOOptionBits> (kIOMemoryMapperNone), 4096, 4096);
+  if (!page) return nullptr;
+  IOByteCount length = 0;
+  *phys = page->getPhysicalSegment (0, &length, kIOMemoryMapperNone);
+  if (page->getBytesNoCopy () && *phys && !(*phys & 4095) && length >= 4096) return page;
+  page->release ();
+  return nullptr;
+}
+
+// What probeUfsCoherence works with. A switch while the disk is in use calls it before it takes the command slots, since nothing may
+// allocate from then on.
+static bool ufsCoherencePrepare (void)
+{
+  uint64_t phys = 0;
+  if (!gUfsProbeRef) gUfsProbeRef = static_cast<uint8_t *> (IOMalloc (4096));
+  if (!gUfsProbePage) gUfsProbePage = ufsOnePage (&phys);
+  if (!gUfsSmmuTable) gUfsSmmuTable = ufsOnePage (&phys);
+  return gUfsProbeRef && gUfsProbePage && gUfsSmmuTable;
+}
 
 static bool ufsAtosCheck (uintptr_t cb, uint64_t pa)
 {
@@ -1229,20 +1255,17 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
 {
   if (!gHost.smmu || !gHost.cb || gUfsSmmuBank == 0xffffffffU) return false;
   const uintptr_t smmu = gHost.smmu, cb = gHost.cb;
+  const uint32_t banks = read32 (smmu, 0x24) & 255U;
+  // Never enable Stage-1 translation on the top bank (banks - 1), which SmmuBypass.h
+  // shares across touch, audio, and sensor DMA streams.
+  if (banks < 2U || gUfsSmmuBank >= banks - 1U) return false;
   const uint32_t idr0 = read32 (smmu, 0x20), idr2 = read32 (smmu, 0x28);
   uint32_t tcr2 = 0;
   if (!ufsSmmuSupports36BitStage1 (idr0, idr2, &tcr2)) return false;
-  IOBufferMemoryDescriptor *tbl = IOBufferMemoryDescriptor::inTaskWithOptions (
-    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone), 4096, 4096);
-  if (!tbl) return false;
-  uint64_t *l1 = static_cast<uint64_t *> (tbl->getBytesNoCopy ());
+  uint64_t *l1 = static_cast<uint64_t *> (gUfsSmmuTable->getBytesNoCopy ());
   IOByteCount segLen = 0;
-  const uint64_t tblPa = tbl->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone);
-  if (!l1 || !tblPa || (tblPa & 4095) || segLen < 4096 || tblPa >= (1ULL << 36)) {
-    tbl->release ();
-    return false;
-  }
+  const uint64_t tblPa = gUfsSmmuTable->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone);
+  if (tblPa >= (1ULL << 36)) return false;
   ufsSmmuFillIdentityL1 (l1, tblPa);
   cacheCivac (l1, 4096);
 
@@ -1267,7 +1290,6 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
   if (fsrPre & kUfsSmmuFaults) write32 (cb, 0x58, fsrPre);
   if (!tlbOk || read32 (cb, 0x20) != static_cast<uint32_t> (tblPa) || read32 (cb, 0x30) != kUfsSmmuTcr36) {
     ufsSmmuRollbackBypass (cb);
-    tbl->release ();
     return false;
   }
   write32 (cb, 0x0, kUfsSmmuSctlrOn);
@@ -1283,17 +1305,18 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
   }
   if (!ok) {
     ufsSmmuRollbackBypass (cb);
-    tbl->release ();
     return false;
   }
-  gUfsSmmuTable = tbl;
   return true;
 }
 
-static void probeUfsCoherence (void)
+// `held`: asked for while the disk is in use, with every command slot taken by the caller (hostSwitch); else at the start, where the boot
+// argument decides.
+static void probeUfsCoherence (bool held)
 {
-  uint32_t wanted = 0;
+  uint32_t wanted = 1;
   PE_parse_boot_argn ("native-ufs-coherent", &wanted, sizeof (wanted));
+  if (held) wanted = 1;
   if (gHost.smmu && gHost.cb && gUfsSmmuBank != 0xffffffffU) {
     printf ("UKE UFS SMMU: bank=%u idr0=%08x idr1=%08x idr2=%08x cbar=%08x cba2r=%08x sctlr=%08x fsr=%08x phys=%llx wanted=%u\n",
             gUfsSmmuBank, read32 (gHost.smmu, 0x20), read32 (gHost.smmu, 0x24), read32 (gHost.smmu, 0x28),
@@ -1307,63 +1330,41 @@ static void probeUfsCoherence (void)
     return;
   }
   if (!gHost.ready || !gZeroCopy) return;
-  uint8_t *ref = static_cast<uint8_t *> (IOMalloc (4096));
-  if (!ref) return;
-  if (hostRead4k (0, 1, 1, ref) != kIOReturnSuccess || memcmp (ref, "EFI PART", 8) != 0) {
-    IOFree (ref, 4096);
-    gUfsCoherentProbed = -1;
-    return;
-  }
-  IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
-    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone), 4096, 4096);
-  if (!dma) {
-    IOFree (ref, 4096);
-    gUfsCoherentProbed = -1;
-    return;
-  }
-  uint8_t *probe = static_cast<uint8_t *> (dma->getBytesNoCopy ());
+  if (!ufsCoherencePrepare ()) { gUfsCoherentProbed = -1; return; }
+  uint8_t *ref = gUfsProbeRef, *probe = static_cast<uint8_t *> (gUfsProbePage->getBytesNoCopy ());
   IOByteCount segLen = 0;
-  const uint64_t phys = dma->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone);
-  bool ok = (probe && phys && !(phys & 4095) && segLen >= 4096 && phys < gDmaLimit);
-  bool stage1Enabled = false;
-  if (ok) {
-    stage1Enabled = enableUfsStage1Coherent (phys);
-    if (!stage1Enabled) {
-      gUfsCoherent = false;
-      gUfsCoherentProbed = -3;
-      dma->release ();
-      IOFree (ref, 4096);
-      return;
-    }
-  }
+  const uint64_t phys = gUfsProbePage->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone);
+  const auto readLba1 = [&] (void) {
+    const UfsPrd prd = { phys, 4096U };
+    bool pooled = false;
+    const UfsSlot slot = held ? ufsSlot (0) : hostSlotTake (&pooled);
+    const uint8_t cdb[10] = { 0x28, 0, 0, 0, 0, 1, 0, 0, 1, 0 };
+    uint32_t scsi = 0;
+    const IOReturn st = hostScsiDir (slot, 0, cdb, 10, 2U, 4096U, 1000000U, &scsi, &prd, 1U, probe);
+    hostSlotGive (slot, pooled);
+    return st == kIOReturnSuccess && scsi == 0;
+  };
+  gUfsCoherent = false;
+  if (phys >= gDmaLimit || !readLba1 () || memcmp (probe, "EFI PART", 8) != 0) { gUfsCoherentProbed = -1; return; }
+  memcpy (ref, probe, 4096);
+  if (!enableUfsStage1Coherent (phys)) { gUfsCoherentProbed = -3; return; }
+  bool ok = true;
   const uint8_t fills[3] = { 0x5A, 0xA5, 0x3C };
   gUfsCoherent = true;
   for (unsigned r = 0; ok && r < 3; ++r) {
     // Dirty every 64-byte cache line in CPU L1/L2 without cleaning to DRAM; slot.ucd stays cleaned.
     memset (probe, fills[r], 4096);
     ufsCoherentRelease ();
-    const UfsPrd prd = { phys, 4096U };
-    bool pooled = false;
-    const UfsSlot slot = hostSlotTake (&pooled);
-    const uint8_t cdb[10] = { 0x28, 0, 0, 0, 0, 1, 0, 0, 1, 0 };
-    uint32_t scsi = 0;
-    const IOReturn st = hostScsiDir (slot, 0, cdb, 10, 2U, 4096U, 1000000U, &scsi, &prd, 1U, probe);
-    hostSlotGive (slot, pooled);
+    const bool read = readLba1 ();
     const uint32_t fsrNow = read32 (gHost.cb, 0x58);
     if (fsrNow & kUfsSmmuFaults) gUfsCoherentFsr = fsrNow;
     const bool fsrClean = (fsrNow & kUfsSmmuFaults) == 0;
-    if (st != kIOReturnSuccess || scsi != 0 || !fsrClean || memcmp (probe, ref, 4096) != 0) ok = false;
+    if (!read || !fsrClean || memcmp (probe, ref, 4096) != 0) ok = false;
   }
-  if (!ok && probe) cacheCivac (probe, 4096);
+  if (!ok) cacheCivac (probe, 4096);
   gUfsCoherent = ok && !gHost.poisoned;
-  if (!gUfsCoherent && stage1Enabled) {
-    ufsSmmuRollbackBypass (gHost.cb);
-    if (gUfsSmmuTable) { gUfsSmmuTable->release (); gUfsSmmuTable = nullptr; }
-  }
+  if (!gUfsCoherent) ufsSmmuRollbackBypass (gHost.cb);
   gUfsCoherentProbed = gUfsCoherent ? 1 : -4;
-  dma->release ();
-  IOFree (ref, 4096);
 }
 
 static void hostEnableInterrupt (void)
@@ -1463,8 +1464,14 @@ struct UfsMcqQueue {
   uintptr_t cqisBase = 0;
 };
 
-static bool gMcqActive = false;
-static volatile int32_t gMcqStatus = 0;
+static bool gMcqActive = false;        // changes only while no command is in flight and none can start (hostSwitch)
+static bool gMcqReady = false;         // register windows and queue memory are there
+static bool gMcqWide = false;          // the controller addresses 64 bits
+static volatile int32_t gMcqStatus = 0;   // 1 queues in use, 0 not asked for, negative: why not (hostMcqPrepare, hostMcqStart)
+// For the log: commands completed through the queues; entries that were announced but could not be read at once; those given up for the
+// moment; and entries that name no command.
+static volatile uint64_t gMcqDone = 0, gMcqLate = 0, gMcqEmpty = 0, gMcqUnknown = 0;
+static constexpr unsigned kMcqRereads = 64;
 static OSSharedPtr<IOMemoryMap> gMcqCfgMap, gMcqSqdMap, gMcqVsMap;
 static uintptr_t gMcqCfg = 0, gMcqSqd = 0, gMcqVs = 0;
 static UfsMcqQueue gMcqQueues[kMcqQueues];
@@ -1486,40 +1493,57 @@ static int mcqFindSlotByUcd (unsigned qid, uint64_t ucdPa)
   return -1;
 }
 
+// Takes the completions the controller has added to a queue. The entries are in write-combined memory and their tail is a device register: a
+// CPU may run the memory read ahead of the register read and so see an entry as it was before the controller filled it in. The barrier
+// between the two keeps them in order (in Linux it is part of readl). Without it such an entry read as empty and was passed over, its
+// command never completed, and after the timeout the whole disk was given up.
 static void mcqDrainQueue (unsigned qid, bool fromIrq)
 {
   UfsMcqQueue &q = gMcqQueues[qid];
   const boolean_t prevIrq = fromIrq ? FALSE : ml_set_interrupts_enabled (FALSE);
-  while (__atomic_exchange_n (&q.cqSpin, 1U, __ATOMIC_ACQUIRE) != 0U) {
+  for (uint32_t tries = 0; __atomic_exchange_n (&q.cqSpin, 1U, __ATOMIC_ACQUIRE) != 0U; ++tries) {
+    if (gHostPanic && tries > 1000000U) break;   // the CPU that holds it has been stopped
     __asm__ volatile ("yield" ::: "memory");
   }
   const uint32_t cqTail = ufsMcqBytesToSlot (read32 (q.cqdBase, kMcqRegTp), kMcqMaxEntries);
+  __asm__ volatile ("dmb oshld" ::: "memory");
   uint32_t wokeMask = 0;
   const uint64_t now = (q.cqHead != cqTail) ? mach_absolute_time () : 0;
   bool moved = false;
   while (q.cqHead != cqTail) {
     volatile UfsMcqCqe *cqe = reinterpret_cast<volatile UfsMcqCqe *> (q.cqVirt + q.cqHead * kMcqEntryBytes);
-    const uint64_t rawAddr = cqe->ucdBaseAddr;
-    if (rawAddr) {
-      const uint8_t ocs = cqe->ocs;
-      cqe->ucdBaseAddr = 0;
-      const int slot = mcqFindSlotByUcd (qid, rawAddr & kMcqCqeUcdBaMask);
-      if (slot >= 0 && static_cast<unsigned> (slot) < kSlots) {
-        __atomic_store_n (&gSlotMcqOcs[slot], ocs, __ATOMIC_RELEASE);
-        __atomic_store_n (&gSlotMcqDone[slot], 1U, __ATOMIC_RELEASE);
-        uint64_t clear = 0;
-        __atomic_compare_exchange_n (&gSlotDoneAt[slot], &clear, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-        __atomic_add_fetch (&gSlotGen[slot], 1, __ATOMIC_RELEASE);
-        wokeMask |= (1U << slot);
+    uint64_t rawAddr = cqe->ucdBaseAddr;
+    if (!rawAddr) {
+      __atomic_fetch_add (&gMcqLate, 1, __ATOMIC_RELAXED);
+      for (unsigned again = 0; !rawAddr && again < kMcqRereads; ++again) {
+        __asm__ volatile ("dsb sy" ::: "memory");
+        rawAddr = cqe->ucdBaseAddr;
       }
+      if (!rawAddr) {   // never passed over: it stays at the head, and whoever waits for the command looks again
+        __atomic_fetch_add (&gMcqEmpty, 1, __ATOMIC_RELAXED);
+        break;
+      }
+    }
+    const uint8_t ocs = cqe->ocs & kMcqCqeOcsMask;
+    cqe->ucdBaseAddr = 0;
+    const int slot = mcqFindSlotByUcd (qid, rawAddr & kMcqCqeUcdBaMask);
+    if (slot >= 0 && static_cast<unsigned> (slot) < kSlots) {
+      __atomic_store_n (&gSlotMcqOcs[slot], ocs, __ATOMIC_RELEASE);
+      __atomic_store_n (&gSlotMcqDone[slot], 1U, __ATOMIC_RELEASE);
+      uint64_t clear = 0;
+      __atomic_compare_exchange_n (&gSlotDoneAt[slot], &clear, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+      __atomic_add_fetch (&gSlotGen[slot], 1, __ATOMIC_RELEASE);
+      wokeMask |= (1U << slot);
+      __atomic_fetch_add (&gMcqDone, 1, __ATOMIC_RELAXED);
+    } else {
+      __atomic_fetch_add (&gMcqUnknown, 1, __ATOMIC_RELAXED);
     }
     q.cqHead = ufsMcqNextSlot (q.cqHead, kMcqMaxEntries);
     moved = true;
   }
   if (moved) {
-    __asm__ volatile ("dsb sy" ::: "memory");
+    __asm__ volatile ("dmb oshst" ::: "memory");   // the entries are marked empty before the controller may fill them again
     write32 (q.cqdBase, kMcqRegHp, ufsMcqSlotToBytes (q.cqHead));
-    __asm__ volatile ("dsb sy" ::: "memory");
   }
   __atomic_store_n (&q.cqSpin, 0U, __ATOMIC_RELEASE);
   if (!fromIrq) ml_set_interrupts_enabled (prevIrq);
@@ -1552,10 +1576,9 @@ static void hostMcqSubmit (unsigned slot, const uint32_t words[8])
   if (!gHostPanic) IOLockLock (q.sqLock);
   volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *> (q.sqVirt + q.sqTail * kMcqEntryBytes);
   for (unsigned i = 0; i < 8; ++i) dst[i] = words[i];
-  __asm__ volatile ("dsb sy" ::: "memory");
   q.sqTail = ufsMcqNextSlot (q.sqTail, kMcqMaxEntries);
+  __asm__ volatile ("dmb oshst" ::: "memory");
   write32 (q.sqdBase, kMcqRegTp, ufsMcqSlotToBytes (q.sqTail));
-  __asm__ volatile ("dsb sy" ::: "memory");
   if (!gHostPanic) IOLockUnlock (q.sqLock);
 }
 
@@ -1577,84 +1600,95 @@ static uint32_t hostMcqSlotOcs (unsigned slot)
   return __atomic_load_n (&gSlotMcqOcs[slot], __ATOMIC_ACQUIRE);
 }
 
-static void disableUfsMcqRollbackLegacy (void)
+// The controller has no command and no task, runs, and reports no fatal error.
+static bool hostIdle (void)
 {
-  gMcqActive = false;
-  if (gMcqCfg) {
-    for (unsigned q = 0; q < kMcqQueues; ++q) {
-      const uintptr_t cfg = gMcqCfg + q * kMcqQcfgSize;
-      write32 (cfg, kMcqRegSqAttr, 0U);
-      write32 (cfg, kMcqRegCqAttr, 0U);
-    }
-    __asm__ volatile ("dsb sy" ::: "memory");
-  }
-  const uint32_t memCfg = read32 (gHost.hc, kMcqRegMemCfg);
-  if (memCfg & kMcqModeSelect) {
-    hostWrite (kMcqRegMemCfg, memCfg & ~kMcqModeSelect);
-  }
-  const char *dummyWhy = nullptr;
-  hostStartQueue (&dummyWhy);
+  return (read32 (gHost.hc, 0x34) & 1) && !read32 (gHost.hc, 0x58) && !read32 (gHost.hc, 0x78) &&
+         !(read32 (gHost.hc, 0x20) & kUfsFatalStatus);
 }
 
-static void enableUfsMcq (bool wide)
+static bool hostTestUnitReady (void)
 {
-  uint32_t wanted = 1;
-  PE_parse_boot_argn ("native-ufs-mcq", &wanted, sizeof (wanted));
-  if (wanted == 0) { gMcqStatus = 0; return; }
+  uint8_t tur[6] = { 0, 0, 0, 0, 0, 0 };
+  uint32_t scsi = 0;
+  return hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess && !gHost.poisoned;
+}
+
+// Back to the request list. No command may be in flight.
+static bool hostMcqStop (void)
+{
+  hostWrite (0x24, 0);
+  for (unsigned i = 0; i < kMcqQueues; ++i) mcqDrainQueue (i, false);
+  gMcqActive = false;
+  for (unsigned i = 0; i < kMcqQueues; ++i) {
+    const uintptr_t cfg = gMcqCfg + i * kMcqQcfgSize;
+    write32 (cfg, kMcqRegSqAttr, 0U);
+    write32 (cfg, kMcqRegCqAttr, 0U);
+  }
+  hostWrite (kMcqRegMemCfg, read32 (gHost.hc, kMcqRegMemCfg) & ~kMcqModeSelect);
+  const char *why = nullptr;
+  if (!hostStopQueue (&why) || !hostStartQueue (&why)) return false;
+  if (gIrqMode) hostWrite (0x24, 1U);
+  return true;
+}
+
+// Everything the queues need that allocates or can be missing, once. A switch while the disk is in use has it done beforehand: with every
+// command slot taken, memory that has to be paged out first would never come free.
+static bool hostMcqPrepare (void)
+{
+  if (gMcqReady) return true;
   const uint32_t ver = read32 (gHost.hc, kMcqRegVer);
   const uint32_t cap = read32 (gHost.hc, kMcqRegCap);
-  if (ver < 0x400U || !(cap & kMcqCapSupported)) { gMcqStatus = -1; return; }
+  if (ver < 0x400U || !(cap & kMcqCapSupported)) { gMcqStatus = -1; return false; }
   const uint32_t mcqCap = read32 (gHost.hc, kMcqRegMcqCap);
   const uint32_t maxQ = ufsMcqMaxQueues (mcqCap);
   const uint32_t cfgOff = ufsMcqCfgOffset (mcqCap);
-  if (maxQ < kMcqQueues || cfgOff == 0 || UFS_HC_BASE + cfgOff + kMcqQueues * kMcqQcfgSize > kMcqVsPhys) {
-    gMcqStatus = -1;
-    return;
-  }
-  gMcqCfg = mapPhys (UFS_HC_BASE + cfgOff, kMcqQueues * kMcqQcfgSize, gMcqCfgMap);
-  gMcqSqd = mapPhys (kMcqSqdPhys, kMcqSqdSize, gMcqSqdMap);
-  gMcqVs  = mapPhys (kMcqVsPhys, kMcqVsSize, gMcqVsMap);
-  if (!gMcqCfg || !gMcqSqd || !gMcqVs) { gMcqStatus = -2; return; }
+  if (maxQ < kMcqQueues || cfgOff == 0 || UFS_HC_BASE + cfgOff + kMcqQueues * kMcqQcfgSize > kMcqVsPhys) { gMcqStatus = -1; return false; }
+  if (!gMcqCfg) gMcqCfg = mapPhys (UFS_HC_BASE + cfgOff, kMcqQueues * kMcqQcfgSize, gMcqCfgMap);
+  if (!gMcqSqd) gMcqSqd = mapPhys (kMcqSqdPhys, kMcqSqdSize, gMcqSqdMap);
+  if (!gMcqVs) gMcqVs = mapPhys (kMcqVsPhys, kMcqVsSize, gMcqVsMap);
+  if (!gMcqCfg || !gMcqSqd || !gMcqVs) { gMcqStatus = -2; return false; }
 
-  for (unsigned s = 0; s < gSlotCount && s < kSlots; ++s) {
-    gSlotUcdPhys[s] = ufsSlot (s).ucdPhys;
-  }
-
+  for (unsigned s = 0; s < gSlotCount && s < kSlots; ++s) gSlotUcdPhys[s] = ufsSlot (s).ucdPhys;
   for (unsigned i = 0; i < kMcqQueues; ++i) {
     UfsMcqQueue &q = gMcqQueues[i];
-    uint8_t *sqCached = nullptr, *cqCached = nullptr;
-    q.sqDma = hostContiguous (4096, kIOMapWriteCombineCache, wide, &sqCached, &q.sqPhys);
-    q.cqDma = hostContiguous (4096, kIOMapWriteCombineCache, wide, &cqCached, &q.cqPhys);
-    if (!q.sqDma || !q.cqDma) { gMcqStatus = -3; return; }
-    q.sqMap = OSSharedPtr<IOMemoryMap> (q.sqDma->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
-    q.cqMap = OSSharedPtr<IOMemoryMap> (q.cqDma->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
+    uint8_t *cached = nullptr;
+    if (!q.sqDma) q.sqDma = hostContiguous (4096, kIOMapWriteCombineCache, gMcqWide, &cached, &q.sqPhys);
+    if (!q.cqDma) q.cqDma = hostContiguous (4096, kIOMapWriteCombineCache, gMcqWide, &cached, &q.cqPhys);
+    if (!q.sqDma || !q.cqDma) { gMcqStatus = -3; return false; }
+    if (!q.sqMap) q.sqMap = OSSharedPtr<IOMemoryMap> (q.sqDma->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
+    if (!q.cqMap) q.cqMap = OSSharedPtr<IOMemoryMap> (q.cqDma->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
     q.sqVirt = q.sqMap ? reinterpret_cast<uint8_t *> (q.sqMap->getVirtualAddress ()) : nullptr;
     q.cqVirt = q.cqMap ? reinterpret_cast<uint8_t *> (q.cqMap->getVirtualAddress ()) : nullptr;
-    q.sqLock = IOLockAlloc ();
-    if (!q.sqVirt || !q.cqVirt || !q.sqLock) { gMcqStatus = -3; return; }
-    for (unsigned b = 0; b < 4096; ++b) { q.sqVirt[b] = 0; q.cqVirt[b] = 0; }
-    q.sqTail = 0;
-    q.cqHead = 0;
-    q.cqSpin = 0;
+    if (!q.sqLock) q.sqLock = IOLockAlloc ();
+    if (!q.sqVirt || !q.cqVirt || !q.sqLock) { gMcqStatus = -3; return false; }
     q.sqdBase  = gMcqSqd + i * kMcqOprStride + kMcqOprSqdOff;
     q.cqdBase  = gMcqSqd + i * kMcqOprStride + kMcqOprCqdOff;
     q.cqisBase = gMcqSqd + i * kMcqOprStride + kMcqOprCqisOff;
   }
-  __asm__ volatile ("dsb sy" ::: "memory");
+  gMcqReady = true;
+  return true;
+}
 
-  const char *stopWhy = nullptr;
-  if (!hostStopQueue (&stopWhy)) {
-    gMcqStatus = -4;
-    const char *startWhy = nullptr;
-    hostStartQueue (&startWhy);
-    return;
+// From the request list to the queues, in Linux's order: the list stays enabled, the mode is selected, then the queues are described and
+// enabled. No command may be in flight. On a failure the request list is back in charge.
+static bool hostMcqStart (void)
+{
+  if (!hostIdle ()) { gMcqStatus = -4; return false; }
+  hostWrite (0x24, 0);
+  for (unsigned i = 0; i < kMcqQueues; ++i) {
+    UfsMcqQueue &q = gMcqQueues[i];
+    for (unsigned b = 0; b < 4096; b += 4) {
+      *reinterpret_cast<volatile uint32_t *> (q.sqVirt + b) = 0;
+      *reinterpret_cast<volatile uint32_t *> (q.cqVirt + b) = 0;
+    }
   }
-  // Configure MAC (use full hardware MCQ slot limit up to 64) and enable MCQ mode
-  const uint32_t hwMac = (cap & 0xffU) + 1U;
+  __asm__ volatile ("dsb sy" ::: "memory");
+  // Commands the controller may hold at once: all it has, up to 64, and at least one for every slot
+  const uint32_t hwMac = (read32 (gHost.hc, kMcqRegCap) & 0xffU) + 1U;
   const uint32_t targetMac = hwMac > gSlotCount ? (hwMac <= 64U ? hwMac : 64U) : gSlotCount;
-  hostWrite (kMcqRegMcqCfg, ufsMcqEncodeMac (read32 (gHost.hc, kMcqRegMcqCfg), targetMac));
   hostWrite (kMcqRegMemCfg, read32 (gHost.hc, kMcqRegMemCfg) | kMcqModeSelect);
-
+  hostWrite (kMcqRegMcqCfg, ufsMcqEncodeMac (read32 (gHost.hc, kMcqRegMcqCfg), targetMac));
   for (unsigned i = 0; i < kMcqQueues; ++i) {
     UfsMcqQueue &q = gMcqQueues[i];
     const uintptr_t cfg = gMcqCfg + i * kMcqQcfgSize;
@@ -1671,24 +1705,76 @@ static void enableUfsMcq (bool wide)
     write32 (cfg, kMcqRegSqAttr, ufsMcqSqAttrValue (i, kMcqMaxEntries));
     __asm__ volatile ("dsb sy" ::: "memory");
     if (!(read32 (cfg, kMcqRegCqAttr) & (1U << 31)) || !(read32 (cfg, kMcqRegSqAttr) & (1U << 31))) {
+      hostMcqStop ();
       gMcqStatus = -5;
-      disableUfsMcqRollbackLegacy ();
-      return;
+      return false;
+    }
+    // Where the controller stands: 0 after a reset, elsewhere when the queues were in use before
+    q.sqTail = ufsMcqBytesToSlot (read32 (q.sqdBase, kMcqRegTp), kMcqMaxEntries);
+    q.cqHead = ufsMcqBytesToSlot (read32 (q.cqdBase, kMcqRegHp), kMcqMaxEntries);
+    if (ufsMcqBytesToSlot (read32 (q.sqdBase, kMcqRegHp), kMcqMaxEntries) != q.sqTail ||
+        ufsMcqBytesToSlot (read32 (q.cqdBase, kMcqRegTp), kMcqMaxEntries) != q.cqHead) {
+      hostMcqStop ();
+      gMcqStatus = -7;
+      return false;
     }
   }
-
   gMcqActive = true;
-  uint8_t tur[6] = { 0, 0, 0, 0, 0, 0 };
-  uint32_t scsi = 0;
-  const IOReturn st = hostScsi (0, tur, 6, false, 0, 200000, &scsi);
-  if (st != kIOReturnSuccess || gHost.poisoned) {
-    gMcqStatus = -6;
+  if (!hostTestUnitReady ()) {
     gHost.poisoned = false;
     gHost.ready = true;
-    disableUfsMcqRollbackLegacy ();
-    return;
+    hostMcqStop ();
+    gMcqStatus = -6;
+    return false;
   }
+  if (gIrqMode) hostWrite (0x24, kMcqCqEventStatus);
   gMcqStatus = 1;
+  return true;
+}
+
+static void enableUfsMcq (bool wide)
+{
+  gMcqWide = wide;
+  uint32_t wanted = 1;
+  PE_parse_boot_argn ("native-ufs-mcq", &wanted, sizeof (wanted));
+  if (wanted == 0) { gMcqStatus = 0; return; }
+  if (hostMcqPrepare ()) hostMcqStart ();
+}
+
+// Changes how the controller is driven while the disk is in use (kern.unixnu_ufs_mcq, kern.unixnu_ufs_coherent). Every slot of the pool is
+// taken first, so that nothing is in flight and nothing starts; a thread never holds two slots, so they all come free. From the first slot
+// on nothing here may allocate: memory that has to be paged out first would never come free.
+enum class UfsSwitch { Queues, Coherent };
+static int hostSwitch (UfsSwitch what, bool on)
+{
+  static volatile uint32_t switching = 0;
+  if (!gHost.ready || gHost.poisoned || gHostPanic || gSlotCount < 2) return -1;
+  if (what == UfsSwitch::Coherent && (!gHost.cb || gUfsSmmuBank == 0xffffffffU || !gZeroCopy)) return -1;
+  if (on && !(what == UfsSwitch::Queues ? hostMcqPrepare () : ufsCoherencePrepare ())) return -1;
+  if (__atomic_exchange_n (&switching, 1U, __ATOMIC_ACQUIRE)) return -1;
+  const unsigned pool = gSlotCount - 1;   // the last one is the panic log's
+  for (unsigned i = 0; i < pool; ++i) {
+    bool pooled;
+    (void) hostSlotTake (&pooled);
+  }
+  bool ok = !gHost.poisoned;
+  if (ok && what == UfsSwitch::Queues && on != gMcqActive) {
+    ok = on ? hostMcqStart () : hostMcqStop () && hostTestUnitReady ();
+    if (!on && ok) gMcqStatus = 0;
+  } else if (ok && what == UfsSwitch::Coherent && on != gUfsCoherent) {
+    if (on) {
+      probeUfsCoherence (true);
+      ok = gUfsCoherent;
+    } else {
+      gUfsCoherent = false;
+      gUfsCoherentProbed = -2;
+      ufsSmmuRollbackBypass (gHost.cb);
+      ok = hostTestUnitReady ();
+    }
+  }
+  for (unsigned i = 0; i < pool; ++i) hostSlotGive (ufsSlot (i), true);
+  __atomic_store_n (&switching, 0U, __ATOMIC_RELEASE);
+  return ok ? 0 : -1;
 }
 
 // Bring the live controller up for reading: map, SMMU pass-through for the UFS stream, take over
@@ -1993,7 +2079,7 @@ static bool hostBringUp (const char **why)
     uint32_t scsi = 0;
     if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
       gHost.ready = true;
-      probeUfsCoherence ();
+      probeUfsCoherence (false);
       enableUfsMcq (wide);
       hostEnableInterrupt ();
       return true;
@@ -2136,6 +2222,264 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
   storeAccount (&native_ufs_store_rd_ops, &native_ufs_store_rd_ticks, t0, 'r', asked);
   return ok;
 }
+
+// Pipelined store reads and zero-copy descriptor transfers (tunable via kern.unixnu_ufs_pipe, _chunk_kb, _desc).
+static constexpr unsigned kMaxPipeSlots = 8;
+static volatile uint32_t gUfsPipeDepth = 4;      // max commands in flight per request (1..kMaxPipeSlots)
+static volatile uint32_t gUfsChunkBlocks = 64;   // 256 KiB per command (16..256 blocks = 64 KiB..1 MiB)
+static volatile uint32_t gUfsDescEnable = 1;     // 1: DMA straight to/from caller IOMemoryDescriptor when coherent
+static volatile uint64_t gDescReadOps = 0, gDescWriteOps = 0, gDescBlocks = 0, gDescBatches = 0, gDescFallbacks = 0,
+                         gReadvOps = 0, gReadvRuns = 0;
+
+struct StoreDirectRun { uint64_t block; uint32_t count; uint8_t *dst; };
+
+extern "C" int native_ufs_store_readv (const void *runsPtr, uint32_t count)
+{
+  const StoreDirectRun *runs = static_cast<const StoreDirectRun *> (runsPtr);
+  if (!gHost.ready || !gStoreRegionBlocks || !runs || !count) return 0;
+  const uint64_t t0 = mach_absolute_time ();
+  uint32_t totalBlocks = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!runs[i].dst || !runs[i].count || runs[i].count > kXferMax / 4096 ||
+        runs[i].block >= gStoreRegionBlocks || runs[i].count > gStoreRegionBlocks - runs[i].block) return 0;
+    totalBlocks += runs[i].count;
+  }
+  uint32_t pipeMax = __atomic_load_n (&gUfsPipeDepth, __ATOMIC_RELAXED);
+  if (pipeMax < 1) pipeMax = 1;
+  if (pipeMax > kMaxPipeSlots) pipeMax = kMaxPipeSlots;
+  int ok = 1;
+  uint32_t pos = 0;
+  while (pos < count && ok) {
+    UfsSlot slots[kMaxPipeSlots];
+    bool pooled[kMaxPipeSlots] = {};
+    UfsPrd prd[kMaxPrds];   // reused per command: hostScsiIssue copies it into slot.ucd (keeps kernel stack small)
+    uint8_t usedDirect[kMaxPipeSlots] = {};
+    uint64_t deadlines[kMaxPipeSlots] = {};
+    uint32_t scsi[kMaxPipeSlots] = {};
+    IOReturn st[kMaxPipeSlots] = {};
+    unsigned batch = 0;
+    slots[0] = hostSlotTake (&pooled[0]);
+    batch = 1;
+    while (batch < pipeMax && pos + batch < count) {
+      if (!hostSlotTryTake (&slots[batch], &pooled[batch])) break;
+      ++batch;
+    }
+    unsigned issued = 0;
+    for (unsigned k = 0; k < batch; ++k) {
+      const StoreDirectRun &r = runs[pos + k];
+      const uint32_t bytes = r.count * 4096U;
+      const unsigned prds = hostBuildPrds (r.dst, bytes, prd);
+      usedDirect[k] = prds ? 1U : 0U;
+      if (!prds && bytes > kDataMax) {
+        st[k] = kIOReturnBadArgument;
+        break;
+      }
+      __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
+      const uint64_t lba = gStoreRegionFirst + r.block;
+      uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                          0, uint8_t (r.count >> 8), uint8_t (r.count), 0 };
+      st[k] = hostScsiIssue (slots[k], 0, cdb, 10, 2, bytes, 10000000, &deadlines[k], &scsi[k],
+                             prds ? prd : nullptr, prds, prds ? r.dst : nullptr);
+      if (st[k] != kIOReturnSuccess) break;
+      ++issued;
+    }
+    for (unsigned k = 0; k < issued; ++k) {
+      const StoreDirectRun &r = runs[pos + k];
+      st[k] = hostScsiAwait (slots[k], 0, r.count * 4096U, deadlines[k], &scsi[k], usedDirect[k] ? r.dst : nullptr, 2);
+      if (st[k] == kIOReturnSuccess && !usedDirect[k]) memcpy (r.dst, slots[k].data, r.count * 4096U);
+    }
+    for (unsigned k = 0; k < batch; ++k) hostSlotGive (slots[k], pooled[k]);
+    for (unsigned k = 0; k < batch; ++k) {
+      if (k < issued && st[k] == kIOReturnSuccess) continue;
+      // Retryable BUSY/TASK_SET_FULL or unissued remainder: finish synchronously through hostRead4k.
+      const StoreDirectRun &r = runs[pos + k];
+      if (hostRead4k (0, gStoreRegionFirst + r.block, r.count, r.dst) != kIOReturnSuccess) { ok = 0; break; }
+    }
+    pos += batch;
+  }
+  __atomic_fetch_add (&gReadvOps, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add (&gReadvRuns, count, __ATOMIC_RELAXED);
+  storeAccount (&native_ufs_store_rd_ops, &native_ufs_store_rd_ticks, t0, 'r', totalBlocks);
+  return ok;
+}
+
+// Build PRDT entries directly from an IOMemoryDescriptor's wired physical segments. Returns 4K blocks covered (0 = ineligible).
+static uint32_t buildDescPrds (IOMemoryDescriptor *desc, uint64_t descOff, uint32_t maxBlocks, UfsPrd *prd, unsigned *prdsOut)
+{
+  *prdsOut = 0;
+  if (!desc || !maxBlocks || (descOff & 4095) || !gDmaLimit) return 0;
+  const uint64_t maxBytes = static_cast<uint64_t> (maxBlocks) * 4096ULL;
+  uint64_t got = 0;
+  unsigned count = 0;
+  while (got < maxBytes) {
+    IOByteCount segLen = 0;
+    const addr64_t phys = desc->getPhysicalSegment (descOff + got, &segLen, kIOMemoryMapperNone);
+    if (!phys || (phys & 4095) || segLen < 4096 || phys >= gDmaLimit) break;
+    uint64_t avail = segLen;
+    if (avail > gDmaLimit - phys) avail = gDmaLimit - phys;
+    if (avail > maxBytes - got) avail = maxBytes - got;
+    avail &= ~4095ULL;
+    if (!avail) break;
+    uint64_t curPhys = phys, curRem = avail;
+    bool full = false;
+    while (curRem) {
+      if (count && prd[count - 1].addr + prd[count - 1].bytes == curPhys && prd[count - 1].bytes < kPrdMax) {
+        const uint32_t room = kPrdMax - prd[count - 1].bytes;
+        const uint32_t add = curRem < room ? static_cast<uint32_t> (curRem) : room;
+        prd[count - 1].bytes += add;
+        curPhys += add;
+        curRem -= add;
+        got += add;
+      } else {
+        if (count == kMaxPrds) { full = true; break; }
+        const uint32_t add = curRem < kPrdMax ? static_cast<uint32_t> (curRem) : kPrdMax;
+        prd[count].addr = curPhys;
+        prd[count].bytes = add;
+        ++count;
+        curPhys += add;
+        curRem -= add;
+        got += add;
+      }
+    }
+    if (full) break;
+  }
+  *prdsOut = count;
+  return static_cast<uint32_t> (got / 4096ULL);
+}
+
+// Pipelined zero-copy DMA straight to/from a caller's IOMemoryDescriptor when hardware coherence is active.
+// Returns >0 blocks transferred, 0 if ineligible (caller falls back to stage buffer), or -1 on transport error.
+static int64_t hostStoreTransferDesc (uint64_t rel, uint32_t blocks, IOMemoryDescriptor *desc, uint64_t descOff, bool write, bool fua)
+{
+  if (!gHost.ready || gHost.poisoned || !gStoreRegionBlocks || !blocks || !desc || (descOff & 4095) ||
+      rel >= gStoreRegionBlocks || blocks > gStoreRegionBlocks - rel) return 0;
+  if (write && (storeMode () != 2 || !hostInWindow (gStoreRegionFirst + rel, blocks))) return 0;
+  if (!gZeroCopy || !__atomic_load_n (&gUfsDescEnable, __ATOMIC_RELAXED)) return 0;
+
+  const uint64_t t0 = mach_absolute_time ();
+  uint32_t pipeMax = __atomic_load_n (&gUfsPipeDepth, __ATOMIC_RELAXED);
+  if (pipeMax < 1) pipeMax = 1;
+  if (pipeMax > kMaxPipeSlots) pipeMax = kMaxPipeSlots;
+  uint32_t chunkMax = __atomic_load_n (&gUfsChunkBlocks, __ATOMIC_RELAXED);
+  if (chunkMax < 16) chunkMax = 16;
+  if (chunkMax > kXferMax / 4096) chunkMax = kXferMax / 4096;
+
+  uint32_t done = 0;
+  const unsigned dir = write ? 1U : 2U;
+  const uint32_t timeoutUs = write ? 15000000U : 10000000U;
+  while (done < blocks) {
+    UfsSlot slots[kMaxPipeSlots];
+    bool pooled[kMaxPipeSlots] = {};
+    UfsPrd prd[kMaxPrds];   // single 1 KiB scratch reused as each command is issued into its slot's UCD
+    uint32_t chunkBlocks[kMaxPipeSlots] = {};
+    uint64_t chunkRel[kMaxPipeSlots] = {};
+    uint64_t chunkOff[kMaxPipeSlots] = {};
+    uint64_t deadlines[kMaxPipeSlots] = {};
+    uint32_t scsi[kMaxPipeSlots] = {};
+    IOReturn st[kMaxPipeSlots] = {};
+
+    slots[0] = hostSlotTake (&pooled[0]);
+    // Holding slot 0 prevents hostSwitch from changing gUfsCoherent while this batch runs.
+    if (!gUfsCoherent || gHost.poisoned) {
+      hostSlotGive (slots[0], pooled[0]);
+      if (gHost.poisoned) return -1;
+      if (!done) __atomic_fetch_add (&gDescFallbacks, 1, __ATOMIC_RELAXED);
+      return done;
+    }
+
+    unsigned issued = 0, batch = 0;
+    uint32_t batchBlocks = 0;
+    while (batch < pipeMax && done + batchBlocks < blocks) {
+      if (batch > 0 && !hostSlotTryTake (&slots[batch], &pooled[batch])) break;
+      const uint32_t left = blocks - done - batchBlocks;
+      const uint32_t ask = left < chunkMax ? left : chunkMax;
+      const uint64_t curOff = descOff + static_cast<uint64_t> (done + batchBlocks) * 4096ULL;
+      unsigned prds = 0;
+      const uint32_t got = buildDescPrds (desc, curOff, ask, prd, &prds);
+      if (!got || !prds) {
+        if (batch > 0) hostSlotGive (slots[batch], pooled[batch]);
+        break;
+      }
+      chunkBlocks[batch] = got;
+      chunkRel[batch] = rel + done + batchBlocks;
+      chunkOff[batch] = curOff;
+      const uint64_t lba = gStoreRegionFirst + chunkRel[batch];
+      __atomic_fetch_add (&gDirectCommands, 1, __ATOMIC_RELAXED);
+      uint8_t cdb[10] = { write ? uint8_t (0x2a) : uint8_t (0x28), uint8_t (write && fua ? 0x08 : 0),
+                          uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                          0, uint8_t (got >> 8), uint8_t (got), 0 };
+      st[batch] = hostScsiIssue (slots[batch], 0, cdb, 10, dir, got * 4096U, timeoutUs, &deadlines[batch], &scsi[batch],
+                                 prd, prds, nullptr);
+      batchBlocks += got;
+      ++batch;
+      if (st[batch - 1] != kIOReturnSuccess) break;
+      ++issued;
+    }
+    if (!batch) {
+      hostSlotGive (slots[0], pooled[0]);
+      if (!done) __atomic_fetch_add (&gDescFallbacks, 1, __ATOMIC_RELAXED);
+      break;
+    }
+    for (unsigned k = 0; k < issued; ++k) {
+      st[k] = hostScsiAwait (slots[k], 0, chunkBlocks[k] * 4096U, deadlines[k], &scsi[k], nullptr, dir);
+    }
+    for (unsigned k = 1; k < batch; ++k) hostSlotGive (slots[k], pooled[k]);
+
+    // Retry any BUSY/TASK_SET_FULL or unissued chunk cleanly on slot 0 while we still hold it (gUfsCoherent remains stable).
+    bool failed = false;
+    for (unsigned k = 0; k < batch; ++k) {
+      if (k < issued && st[k] == kIOReturnSuccess) continue;
+      if (k < issued && !hostRetryable (st[k], scsi[k], 0)) { failed = true; break; }
+      unsigned prds = 0;
+      const uint32_t blks = buildDescPrds (desc, chunkOff[k], chunkBlocks[k], prd, &prds);
+      if (blks != chunkBlocks[k] || !prds) { failed = true; break; }
+      const uint64_t lba = gStoreRegionFirst + chunkRel[k];
+      uint8_t cdb[10] = { write ? uint8_t (0x2a) : uint8_t (0x28), uint8_t (write && fua ? 0x08 : 0),
+                          uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                          0, uint8_t (blks >> 8), uint8_t (blks), 0 };
+      IOReturn rst = kIOReturnIOError;
+      uint32_t rscsi = 0;
+      for (unsigned attempt = 1;; ++attempt) {
+        rst = hostScsiDir (slots[0], 0, cdb, 10, dir, blks * 4096U, timeoutUs, &rscsi, prd, prds, nullptr);
+        if (!hostRetryable (rst, rscsi, attempt)) break;
+      }
+      if (rst != kIOReturnSuccess) { failed = true; break; }
+    }
+    hostSlotGive (slots[0], pooled[0]);
+    if (failed) return -1;
+    done += batchBlocks;
+    __atomic_fetch_add (&gDescBatches, 1, __ATOMIC_RELAXED);
+  }
+  if (done) {
+    __atomic_fetch_add (write ? &gDescWriteOps : &gDescReadOps, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add (&gDescBlocks, done, __ATOMIC_RELAXED);
+    storeAccount (write ? &native_ufs_store_wr_ops : &native_ufs_store_rd_ops,
+                  write ? &native_ufs_store_wr_ticks : &native_ufs_store_rd_ticks, t0, write ? 'w' : 'r', done);
+  }
+  return done;
+}
+
+extern "C" int64_t native_ufs_store_read_desc (uint64_t rel, uint32_t blocks, void *desc, uint64_t descOff)
+{
+  return hostStoreTransferDesc (rel, blocks, static_cast<IOMemoryDescriptor *> (desc), descOff, false, false);
+}
+
+extern "C" int64_t native_ufs_store_write_desc (uint64_t rel, uint32_t blocks, void *desc, uint64_t descOff, int fua)
+{
+  return hostStoreTransferDesc (rel, blocks, static_cast<IOMemoryDescriptor *> (desc), descOff, true, fua != 0);
+}
+
+extern "C" uint32_t native_ufs_get_pipe (void) { return __atomic_load_n (&gUfsPipeDepth, __ATOMIC_RELAXED); }
+extern "C" void native_ufs_set_pipe (uint32_t v) { __atomic_store_n (&gUfsPipeDepth, v < 1 ? 1 : v > kMaxPipeSlots ? kMaxPipeSlots : v, __ATOMIC_RELAXED); }
+extern "C" uint32_t native_ufs_get_chunk_kb (void) { return __atomic_load_n (&gUfsChunkBlocks, __ATOMIC_RELAXED) * 4U; }
+extern "C" void native_ufs_set_chunk_kb (uint32_t kb) {
+  uint32_t b = kb / 4U;
+  if (b < 16) b = 16;
+  if (b > kXferMax / 4096) b = kXferMax / 4096;
+  __atomic_store_n (&gUfsChunkBlocks, b, __ATOMIC_RELAXED);
+}
+extern "C" int native_ufs_get_desc_en (void) { return __atomic_load_n (&gUfsDescEnable, __ATOMIC_RELAXED) ? 1 : 0; }
+extern "C" void native_ufs_set_desc_en (int on) { __atomic_store_n (&gUfsDescEnable, on ? 1U : 0U, __ATOMIC_RELAXED); }
 
 static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
 {
@@ -3200,6 +3544,8 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
 //                     filled, refused table pages (read error or hash mismatch); all 0 with native-vroot-cache=0
 //   vtc n/KiB         table cache pages (0 when every whole table is wired) and wired verified-root bytes (policies, tables or
 //                     page hashes and index, cache) in KiB
+//   mcq s/n/l/e/u     queues (0 the request list): state, commands completed, entries read again before they were there, entries left for
+//                     later, entries of no command
 extern "C" void native_ufs_stats_text (char *out, size_t size)
 {
   if (!out || !size) return;
@@ -3226,7 +3572,8 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
   }
   snprintf (out, size, "UFS direct=%llu staged=%llu busy=%llu long=%c/%u pauses=%llu/%lluus spins=%llu/%lluus yields=%llu "
             "done=%llu/%llu/%llu/%llu/%llu old=%llu/%x/%u takers=%u poison=%u/%x/%x irqs=%llu sleeps=%llu wakes=%llu/%lluus "
-            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu coh=%u/%d",
+            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu coh=%u/%d "
+            "mcq=%d/%llu/%llu/%llu/%llu desc=%llu/%llu/%lluM/b%llu/f%llu rv=%llu/%llu",
             count (gDirectCommands), count (gStagedCommands), count (gBusyRetries), kind ? static_cast<char> (kind) : '-',
             __atomic_load_n (&gStoreMaxBlocks, __ATOMIC_RELAXED), count (gWaitPauses), us (count (gWaitPauseTicks)),
             static_cast<unsigned long long> (spins), us (spinTicks), count (gWaitYields), count (gWaitRange[0]), count (gWaitRange[1]),
@@ -3237,8 +3584,16 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
             us (count (gIrqWakeMaxTicks)), count (gIrqTimeouts), count (gWindowRequests), count (gWindowBytes) >> 20,
             us (count (gWindowTicks)) / 1000, count (gBounceWaits), us (count (gBounceWaitTicks)) / 1000, verified,
             vtHits, vtMisses, vtReads, vtEvictions, vtWaits, vtFailures, vtPages, vtWiredKiB,
-            gUfsCoherent ? 1U : 0U, static_cast<int> (gUfsCoherentProbed));
+            gUfsCoherent ? 1U : 0U, static_cast<int> (gUfsCoherentProbed),
+            static_cast<int> (gMcqStatus), count (gMcqDone), count (gMcqLate), count (gMcqEmpty), count (gMcqUnknown),
+            count (gDescReadOps), count (gDescWriteOps), count (gDescBlocks) >> 8, count (gDescBatches), count (gDescFallbacks),
+            count (gReadvOps), count (gReadvRuns));
 }
+
+extern "C" int native_ufs_mcq_get (void) { return gMcqActive ? 1 : 0; }
+extern "C" int native_ufs_mcq_set (int on) { return hostSwitch (UfsSwitch::Queues, on != 0); }
+extern "C" int native_ufs_coherent_get (void) { return gUfsCoherent ? 1 : 0; }
+extern "C" int native_ufs_coherent_set (int on) { return hostSwitch (UfsSwitch::Coherent, on != 0); }
 
 void NativeUfsBlock::free ()
 {

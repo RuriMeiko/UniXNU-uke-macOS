@@ -24,6 +24,7 @@
 #include <notify.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,7 +93,13 @@ static void lockAndSleep(void) {
     if (run(argv) != 0) say("the display would not sleep", "");
 }
 
-static int displayAsleep(void) { return CGDisplayIsAsleep(CGMainDisplayID()) != 0; }
+static int displayAsleep(void) {
+    const CGDirectDisplayID id = CGMainDisplayID();
+    return id != kCGNullDirectDisplay && CGDisplayIsAsleep(id) != 0;
+}
+
+static uint64_t uptimeNs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static _Atomic uint64_t gWakeGraceUntil;
 
 // macOS turned its display off (idle) or on (activity) by itself: the kernel's state follows. Runs on one serial queue. Only a user who
 // went idle can lose the display, so it looks again every two seconds then (a film may keep it lit), and never otherwise.
@@ -106,8 +113,9 @@ static void follow(void) {
     int off = 0;
     size_t len = sizeof off;
     if (sysctlbyname("kern.unixnu_screen_off", &off, &len, NULL, 0) != 0) return;
-    if (asleep && !off) { setInt("kern.unixnu_screen_off", 1); say("off", "macOS, idle"); }
-    else if (!asleep && off && active) { setInt("kern.unixnu_screen_off", 0); say("on", "macOS, activity"); }
+    const int inGrace = uptimeNs() < atomic_load(&gWakeGraceUntil);
+    if (asleep && !active && !off && !inGrace) { setInt("kern.unixnu_screen_off", 1); say("off", "macOS, idle"); }
+    else if (!asleep && off) { setInt("kern.unixnu_screen_off", 0); say("on", "macOS, activity"); }
     if (!active && !asleep && !waiting) {
         waiting = 1;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), gQueue, ^{ waiting = 0; follow(); });
@@ -222,6 +230,9 @@ static void *watch(void *unused) {
         for (uint32_t wait = gDeep; state == was;) {
             if (screenWait(was, wait * 1000u, &state) != 0 && errno != EINTR) { perror("screen_wait"); exit(1); }
             if (state != was) {
+                // Hold off follow() for 4s while powerd/WindowServer wakes CGDisplay,
+                // so a stale CGDisplayIsAsleep()==1 never bounces screen_off back to 1.
+                atomic_store(&gWakeGraceUntil, uptimeNs() + 4ull * NSEC_PER_SEC);
                 // The kernel already lit the backlight and told the root domain; powerd wants to hear it too.
                 if (displayAsleep()) {
                     IOPMAssertionID id = 0;
@@ -259,6 +270,7 @@ int main(int argc, char **argv) {
     if (gMaintenance && gMaintenance < 10) gMaintenance = 10;
     if (gMaintenance > 86400) gMaintenance = 86400;
     if (gWindow < 10 || gWindow > 3600) gWindow = 45;
+    atomic_store(&gWakeGraceUntil, uptimeNs() + 10ull * NSEC_PER_SEC);
     if (setInt("kern.unixnu_screen_mode", 1) != 0) { perror("kern.unixnu_screen_mode"); sleep(30); return 1; }
     gQueue = dispatch_queue_create("org.unixnu.uke-screend", DISPATCH_QUEUE_SERIAL);
     if (notify_register_dispatch("com.apple.system.powermanagement.useractivity2", &gActivity, gQueue, ^(int token) { (void)token; follow(); }) !=
@@ -268,7 +280,6 @@ int main(int argc, char **argv) {
         sleep(30);
         return 1;
     }
-    dispatch_async(gQueue, ^{ follow(); });   // the display may be asleep already
     pthread_t t;
     if (pthread_create(&t, NULL, watch, NULL) != 0) return 1;
     say("started", gDeep ? "screen off, later system sleep" : "screen off only");

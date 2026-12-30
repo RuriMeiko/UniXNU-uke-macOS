@@ -681,11 +681,10 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_
 
 extern "C" void native_wifi_logf(int level, const char *fmt, ...) {
     static unsigned logCount;
-    if (logCount > 200 && (logCount % 1000)) { ++logCount; return; }
-    ++logCount;
+    if (level >= 6 && logCount > 200 && (logCount % 1000)) { ++logCount; return; }
+    if (level >= 6) ++logCount;
     char line[160];
     va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
-    (void)level;
     printf("UKE WIFI NET: %s\n", line);
 }
 // This device has no join.txt source (it is not on the modem FAT and the board

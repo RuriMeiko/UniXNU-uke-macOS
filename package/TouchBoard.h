@@ -64,6 +64,9 @@
 // interrupts = <0 0xd0 4> = GIC SPI 208, level high), INTID 240.
 #define TB_TLMM_SPI 208
 #define TB_TLMM_INTID (32u + TB_TLMM_SPI)
+// qupv3_se4_spi: spi@a90000 interrupts = <0x00 0x165 0x04> (GIC SPI 357, level high), INTID 389.
+#define TB_SE_SPI 0x165u
+#define TB_SE_INTID (32u + TB_SE_SPI)
 // INTR_CFG target field: pinctrl-cliffs.c PINGROUP intr_target_bit = 8, intr_target_kpss_val = 3.
 // sheng/Kalama keeps the same value at bit 5; copying that shift leaves the uke target unwritten.
 #define TB_TLMM_INTR_TARGET_BIT 8

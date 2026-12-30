@@ -104,7 +104,7 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
                            uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr)
 {
   *ocs = 15;
-  if (prds > kMaxPrds || (prds && !buffer)) return kIOReturnBadArgument;
+  if (prds > kMaxPrds || (prds && !buffer && !gUfsCoherent)) return kIOReturnBadArgument;
   if (!timeoutUs || dataBytes > (prds ? kXferMax : kDataMax) || (dataBytes & 3) ||
       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
   if (gHost.poisoned) return kIOReturnNotReady;
@@ -127,12 +127,8 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
   gRootDiagnostic.protocol = 0;
   gRootDiagnostic.residual = 0;
   gRootDiagnostic.sense = 0;
-  uint8_t *utrd = slot.utrd;
-  uint64_t ucdPhys = slot.ucdPhys;
-  uint32_t *words = reinterpret_cast<uint32_t *> (utrd);
-  for (unsigned index = 0; index < 8; index++) {
-    words[index] = 0;
-  }
+  const uint64_t ucdPhys = slot.ucdPhys;
+  uint32_t words[8] = {};   // the request descriptor; reading it back from write-combined memory would be slow
   // I (bit 24): the completion sets IS.UTRCS and raises the interrupt (UFSHCI UTRD dword 0; Linux ufshcd UTP_REQ_DESC_INT_CMD).
   words[0] = 0x10000000U | (direction << 25) | (hostInterruptMode () ? 1U << 24 : 0U);
   words[2] = 0x0fU;
@@ -156,7 +152,11 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
     }
     if (sum != dataBytes) return kIOReturnBadArgument;
   }
-  if (!hostMcqActive () && !gListUncached) cacheCivac (slot.utrd, 32);
+  if (!hostMcqActive ()) {
+    volatile uint32_t *entry = reinterpret_cast<volatile uint32_t *> (slot.utrd);
+    for (unsigned index = 0; index < 8; index++) entry[index] = words[index];
+    if (!gListUncached) cacheCivac (slot.utrd, 32);
+  }
   cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
   if (gUfsCoherent) {
     ufsCoherentRelease ();
@@ -401,8 +401,8 @@ static volatile uint32_t gSlotWaitersNow = 0;   // takers waiting for a slot now
 struct UfsSlotWaiter { UfsSlotWaiter *next; int slot; };
 static UfsSlotWaiter *gSlotWaitHead = nullptr, *gSlotWaitTail = nullptr;
 // Hybrid completion waits (as Linux's hybrid block polling): a wait polls for its first gSpinUs microseconds, then sleeps on the
-// completion interrupt. Short commands complete while polling; long ones leave the CPU after the budget.
-static uint32_t gSpinUs = 200;
+// completion interrupt. Default 0: sleep at once on the interrupt (measured 2-4x less CPU with equal or higher sequential speed).
+static uint32_t gSpinUs = 0;
 // Set once by the panic path (native_ufs_log_panic). The CPUs that still run may hold a slot forever, so with one slot it is tried for
 // 200 ms and then used anyway. Commands only poll (TransferPoll.h), so they also run with interrupts masked.
 static bool gHostPanic = false;
@@ -494,6 +494,29 @@ static UfsSlot hostSlotTake (bool *pooled)
   IOLockUnlock (gSlotLock);
   *pooled = true;
   return ufsSlot (index);
+}
+
+// Non-blocking slot acquisition for pipelining additional commands of a batch without ever deadlocking against other threads or
+// hostSwitch (returns false as soon as any waiter is queued or no free slot remains).
+static bool hostSlotTryTake (UfsSlot *out, bool *pooled)
+{
+  *pooled = false;
+  if (gHostPanic || __atomic_load_n (&gSlotWaitersNow, __ATOMIC_ACQUIRE) != 0U) return false;
+  const uint32_t prefMask = 0x01010101U << (static_cast<unsigned> (cpu_number ()) & 7U);
+  uint32_t cur = __atomic_load_n (&gSlotFree, __ATOMIC_ACQUIRE);
+  while (cur != 0U) {
+    const uint32_t cand = (cur & prefMask) ? (cur & prefMask) : cur;
+    const unsigned index = static_cast<unsigned> (__builtin_ctz (cand));
+    if (__atomic_compare_exchange_n (&gSlotFree, &cur, cur & ~(1U << index), true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      const uint32_t busyNow = __atomic_add_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);
+      uint32_t peak = __atomic_load_n (&gSlotsPeak, __ATOMIC_RELAXED);
+      if (busyNow > peak) __atomic_store_n (&gSlotsPeak, busyNow, __ATOMIC_RELAXED);
+      *pooled = true;
+      *out = ufsSlot (index);
+      return true;
+    }
+  }
+  return false;
 }
 
 static void hostSlotGive (const UfsSlot &slot, bool pooled)

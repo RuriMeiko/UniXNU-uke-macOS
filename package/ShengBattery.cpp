@@ -967,7 +967,8 @@ class ShengBattery : public IOPMPowerSource {
         if (!self || !self->wasUp) return;
         sheng_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         self->handle(BmAnswer);
-        if (gWatch) --gWatch;
+        const uint32_t left = gWatch;
+        if (left) gWatch = left - 1;
         sender->setTimeoutMS(gWatch ? kWatchMs : kRefreshMs);
     }
     static volatile uint32_t gWatch;   // readings left at the quick pace

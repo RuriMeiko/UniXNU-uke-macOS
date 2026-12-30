@@ -75,27 +75,29 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
   return p;
 }
 
-// The UFS stream's context bank: the top bank first. A stream mapping left behind by an earlier run (or by another OS that used the SMMU before a
-// warm reset) can still point another stream at that bank; rather than refuse to boot, the next banks down are tried, each held to the same checks
-// (no other valid stream maps it, translation off). Any other refusal (a conflicting mapping of our own stream, no free group, unsupported geometry)
-// is final and is reported as the first attempt saw it.
+// The UFS stream's context bank: leave the top bank (banks - 1) untouched for
+// SmmuBypass.h (shared bypass streams: touch, audio, sensors) so UFS can turn on
+// Stage-1 cache-coherent translation on its own dedicated bank without locking out
+// bypass devices. Try bankFromTop 1..8 first; only fall back to 0 if needed.
 template <class Read>
 static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Read read)
 {
-  enum {kBankAttempts = 8};
-  UfsSmmuPlan first = planUfsSmmuBank(stream, dma, bytes, read, 0);
+  enum {kBankAttempts = 9};
+  UfsSmmuPlan first = planUfsSmmuBank(stream, dma, bytes, read, 1);
   if (!first.error) return first;
-  // "conflicting" is retried too: our own stream may already sit on a lower bank from an earlier run that had to fall back.
+  // "conflicting" is retried too: our own stream may already sit on another bank from an earlier run.
   auto retryable = [](const char *e) {
     return !__builtin_strcmp(e, "reserved context bank already used") || !__builtin_strcmp(e, "reserved context bank not bypass") ||
            !__builtin_strcmp(e, "conflicting UFS stream mapping");
   };
   if (!retryable(first.error)) return first;
-  for (unsigned attempt = 1; attempt < kBankAttempts; ++attempt) {
+  for (unsigned attempt = 2; attempt < kBankAttempts; ++attempt) {
     UfsSmmuPlan next = planUfsSmmuBank(stream, dma, bytes, read, attempt);
     if (!next.error) return next;
     if (!retryable(next.error)) break;
   }
+  UfsSmmuPlan top = planUfsSmmuBank(stream, dma, bytes, read, 0);
+  if (!top.error) return top;
   return first;
 }
 

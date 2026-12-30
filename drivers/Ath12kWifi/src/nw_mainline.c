@@ -431,16 +431,23 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
   if (password) { ui.password_length = password_length; memcpy(ui.password, password, password_length); }
   clear_connection(NW_STA_AUTH); status.ssid_len = length; memcpy(status.ssid, ssid, length); epoch++;
   join_waiting = true; join_deadline = lx_now_ms() + 30000;
+  unsigned freq_out = ui.frequency, has_bssid_out = ui.has_bssid;
   sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
-  lx_shared_spin_unlock(&boundary_lock); return 0;
+  lx_shared_spin_unlock(&boundary_lock);
+  lx_log(4, "ml-connect: len=%zu passlen=%zu freq=%u bssid=%u now=%llu dl=%llu",
+         length, password_length, freq_out, has_bssid_out, (unsigned long long)lx_now_ms(), (unsigned long long)join_deadline);
+  return 0;
 }
 void nw_wifi_disconnect(void) {
-  lx_shared_spin_lock(&boundary_lock); memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
+  lx_shared_spin_lock(&boundary_lock);
+  unsigned prev_op = ui.operation, prev_st = status.state; bool prev_jw = join_waiting;
+  memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
   join_waiting = false; active_scan_unscoped = false; memzero_explicit(&queued_scan, sizeof(queued_scan));
   if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
   clear_connection(radio.enabled ? NW_STA_IDLE : NW_STA_OFF); epoch++;
   sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
   lx_shared_spin_unlock(&boundary_lock);
+  lx_log(4, "ml-disconnect: prev_op=%u prev_st=%u prev_jw=%u", prev_op, prev_st, prev_jw ? 1u : 0u);
 }
 int nw_wifi_teardown_pending(void) {
   lx_shared_spin_lock(&boundary_lock);
@@ -646,10 +653,12 @@ void nw_mainline_run(void) {
   lx_shared_spin_lock(&boundary_lock);
   note_wake();
   if (join_waiting && lx_now_ms() >= join_deadline) {
+    unsigned prev_op = ui.operation;
     join_waiting = false; timed_out = true;
     memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST;
     memzero_explicit(&queued_scan, sizeof(queued_scan));
     clear_connection(NW_STA_IDLE); status.result = NW_RES_TIMEOUT; epoch++;
+    lx_log(4, "ml-timeout: now=%llu dl=%llu prev_op=%u", (unsigned long long)lx_now_ms(), (unsigned long long)join_deadline, prev_op);
   }
   sync_p2p_coex_locked();
   roc_preempt = p2p_preempt_reason; p2p_preempt_reason = NW_ROC_END_NONE;
@@ -699,18 +708,19 @@ void nw_mainline_run(void) {
   if (pending.operation) {
     u8 bytes[512]; struct nw_control_builder b;
     int result = nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
+    int r_begin = 0, r_put = 0, r_send = 0;
     if (!result && pending.operation == NW_CONTROL_JOIN_REQUEST) {
-      result = nw_cfg80211_begin_attempt();
+      result = r_begin = nw_cfg80211_begin_attempt();
       if (!result) {
         nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
-        result = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length) ||
+        result = r_put = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length) ||
           nw_control_put(&b, NW_CONTROL_ATTR_PASSWORD, pending.password, pending.password_length) ||
           (pending.frequency && nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, pending.frequency)) ||
           (pending.has_bssid && nw_control_put(&b, NW_CONTROL_ATTR_BSSID, pending.bssid, ETH_ALEN));
       }
     } else if (!result && pending.operation == NW_CONTROL_DISCONNECT_REQUEST) {
       lx_shared_spin_lock(&boundary_lock); teardown_active = true; lx_shared_spin_unlock(&boundary_lock);
-      result = nw_cfg80211_begin_attempt();
+      result = r_begin = nw_cfg80211_begin_attempt();
       if (!result) nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
     } else if (!result && pending.operation == NW_CONTROL_SCAN_REQUEST) {
       if (pending.ssid_length) result = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length);
@@ -721,9 +731,10 @@ void nw_mainline_run(void) {
         result = nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequencies, pending.scan_frequency_count * 4u);
       }
     }
-    if (!result) result = nw_cfg80211_event_send(&b);
+    if (!result) result = r_send = nw_cfg80211_event_send(&b);
     bool clear_ui = !result ||
                     (pending.operation == NW_CONTROL_DISCONNECT_REQUEST && (result == -ENOTCONN || result == -ERFKILL));
+    unsigned ui_after = 0;
     if (clear_ui || pending.operation == NW_CONTROL_DISCONNECT_REQUEST) {
       lx_shared_spin_lock(&boundary_lock);
       if (pending.operation == NW_CONTROL_DISCONNECT_REQUEST) teardown_active = false;
@@ -732,8 +743,17 @@ void nw_mainline_run(void) {
         if (!result && pending.operation == NW_CONTROL_SCAN_REQUEST && status.state == NW_STA_IDLE) status.state = NW_STA_SCANNING;
         if (!result && pending.operation == NW_CONTROL_JOIN_REQUEST) { status.state = NW_STA_AUTH; status.result = NW_RES_OK; epoch++; }
       }
+      ui_after = ui.operation;
       sync_p2p_coex_locked();
       lx_shared_spin_unlock(&boundary_lock);
+    } else {
+      lx_shared_spin_lock(&boundary_lock);
+      ui_after = ui.operation;
+      lx_shared_spin_unlock(&boundary_lock);
+    }
+    if (pending.operation == NW_CONTROL_JOIN_REQUEST || pending.operation == NW_CONTROL_DISCONNECT_REQUEST) {
+      lx_log(4, "ml-run: op=%u r=%d (begin=%d put=%d send=%d) clear=%u ui_after=%u",
+             pending.operation, result, r_begin, r_put, r_send, clear_ui ? 1u : 0u, ui_after);
     }
     memzero_explicit(bytes, sizeof(bytes));
   }
@@ -784,6 +804,12 @@ void nw_mainline_p2p_coex_get(struct nw_sta_coex_state *out) {
   lx_shared_spin_lock(&boundary_lock); sync_p2p_coex_locked(); *out = p2p_coex; lx_shared_spin_unlock(&boundary_lock);
 }
 struct nw_roc_engine *nw_mainline_p2p_roc(void) { return &p2p_roc; }
-int nw_mainline_pending(void) { return nw_mainline_tx_pending() || nw_awdl_bridge_pending(); }
+static int nw_mainline_ui_pending(void) {
+  lx_shared_spin_lock(&boundary_lock);
+  bool pending = ui.operation != 0;
+  lx_shared_spin_unlock(&boundary_lock);
+  return pending ? 1 : 0;
+}
+int nw_mainline_pending(void) { return nw_mainline_tx_pending() || nw_mainline_ui_pending() || nw_awdl_bridge_pending(); }
 unsigned nw_rx_backlog(void) { return 0; } /* Input is delivered at the NAPI boundary, without another RX queue. */
 unsigned nw_rx_dropped(void) { return rx_drops; }

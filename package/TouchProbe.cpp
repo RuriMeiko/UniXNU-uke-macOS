@@ -30,6 +30,8 @@ extern const uint8_t native_touch_firmware[] __attribute__((weak_import));
 extern const uint32_t native_touch_firmware_size __attribute__((weak_import));
 extern bool uke_keyboard_lid_closed(void) __attribute__((weak_import));
 extern bool uke_screen_is_off(void) __attribute__((weak_import));
+extern int uke_screen_wait(uint32_t seen, uint32_t timeout_ms, uint32_t *now) __attribute__((weak_import));
+extern volatile uint32_t armcpu_gic_ready __attribute__((weak_import));
 }
 
 extern "C" {
@@ -476,9 +478,13 @@ bool configureClock(Session &s, unsigned hz) {
 // INTR_STATUS (bit 0; acknowledged by writing 0). All TLMM pin interrupts share the summary SPI 208
 // (uke-live.dts pinctrl@f000000 interrupts = <0 0xd0 4>), INTID 240.
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute__((weak_import));
+extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 extern "C" {
 volatile uint32_t native_touch_cost[9];
 volatile uint32_t native_touch_doze[4];
+volatile uint32_t native_touch_spi_irq_stats[4];   // [0] 0 not armed, 1 armed, 2 failed, [1] interrupts, [2] timeouts, [3] attach status
+volatile uint32_t native_touch_paused;
 }
 static void touchCostAdd(unsigned slot, uint64_t from) {
     uint64_t ns;
@@ -503,8 +509,111 @@ extern volatile uint64_t native_hid_input_object;
 }
 static volatile uint32_t gTouchIrqEvents;
 static volatile uint32_t *gTouchPin;
+static uintptr_t gSpiSeVa;
+static volatile uint32_t gSpiTxAcc, gSpiRxAcc, gSpiMAcc, gSpiDone;
+static volatile uint8_t gSpiWantTx, gSpiWantRx;
+static bool gSpiIrqArmed;
+static constexpr size_t kSpiIrqMinLen = 256;
+
+static void spiDmaIrq(void *) {
+    const uintptr_t base = gSpiSeVa;
+    if (!base) {
+        if (armcpu_spi_mask) armcpu_spi_mask(TB_SE_INTID, true);
+        return;
+    }
+    const uint32_t ts = rd32(base, SE_DMA_TX_IRQ_STAT);
+    const uint32_t rs = rd32(base, SE_DMA_RX_IRQ_STAT);
+    const uint32_t ms = rd32(base, SE_GENI_M_IRQ_STATUS);
+    const uint32_t ss = rd32(base, 0x640);   // SE_GENI_S_IRQ_STATUS
+    if (ts) wr32(base, SE_DMA_TX_IRQ_CLR, ts);
+    if (rs) wr32(base, SE_DMA_RX_IRQ_CLR, rs);
+    if (ms) wr32(base, SE_GENI_M_IRQ_CLEAR, ms);
+    if (ss) wr32(base, SE_GENI_S_IRQ_CLEAR, ss);
+    const uint32_t tacc = __atomic_or_fetch(&gSpiTxAcc, ts, __ATOMIC_ACQ_REL);
+    const uint32_t racc = __atomic_or_fetch(&gSpiRxAcc, rs, __ATOMIC_ACQ_REL);
+    const uint32_t macc = __atomic_or_fetch(&gSpiMAcc, ms, __ATOMIC_ACQ_REL);
+    native_touch_spi_irq_stats[1] = native_touch_spi_irq_stats[1] + 1;
+    const bool err = ((tacc & GENI_DMA_AHB_ERR) || (racc & GENI_DMA_AHB_ERR) || (macc & GENI_M_ERRORS));
+    const bool done = (!gSpiWantTx || (tacc & GENI_DMA_DONE)) && (!gSpiWantRx || (racc & GENI_DMA_DONE));
+    if (err || done || (!ts && !rs && !ms && !ss)) {
+        if (armcpu_spi_mask) armcpu_spi_mask(TB_SE_INTID, true);
+        if (err || done) {
+            __atomic_store_n(&gSpiDone, err ? 2u : 1u, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gSpiDone);
+        }
+    }
+}
+
+static void spiPrepDma(void *, int has_tx, int has_rx, size_t len) {
+    if (!gSpiIrqArmed || len < kSpiIrqMinLen) return;
+    gSpiWantTx = has_tx ? 1 : 0;
+    gSpiWantRx = has_rx ? 1 : 0;
+    __atomic_store_n(&gSpiTxAcc, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSpiRxAcc, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSpiMAcc, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSpiDone, 0u, __ATOMIC_RELEASE);
+}
+
+static int spiWaitDma(void *, int has_tx, int has_rx, size_t len) {
+    if (!gSpiIrqArmed || len < kSpiIrqMinLen || !armcpu_spi_mask) return 1;   // small transfers stay polled
+    armcpu_spi_mask(TB_SE_INTID, false);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(200, kMillisecondScale, &deadline);
+    while (!__atomic_load_n(&gSpiDone, __ATOMIC_ACQUIRE)) {
+        assert_wait_deadline((event_t)&gSpiDone, THREAD_UNINT, deadline);
+        if (__atomic_load_n(&gSpiDone, __ATOMIC_ACQUIRE)) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            break;
+        }
+        if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) break;
+    }
+    armcpu_spi_mask(TB_SE_INTID, true);
+    uint32_t st = __atomic_load_n(&gSpiDone, __ATOMIC_ACQUIRE);
+    if (!st && gSpiSeVa) {
+        // Final check in case DMA completed right before masking.
+        const uint32_t ts = has_tx ? rd32(gSpiSeVa, SE_DMA_TX_IRQ_STAT) : 0;
+        const uint32_t rs = has_rx ? rd32(gSpiSeVa, SE_DMA_RX_IRQ_STAT) : 0;
+        const uint32_t ms = rd32(gSpiSeVa, SE_GENI_M_IRQ_STATUS);
+        if (ts) wr32(gSpiSeVa, SE_DMA_TX_IRQ_CLR, ts);
+        if (rs) wr32(gSpiSeVa, SE_DMA_RX_IRQ_CLR, rs);
+        if (ms) wr32(gSpiSeVa, SE_GENI_M_IRQ_CLEAR, ms);
+        const uint32_t tacc = __atomic_or_fetch(&gSpiTxAcc, ts, __ATOMIC_ACQ_REL);
+        const uint32_t racc = __atomic_or_fetch(&gSpiRxAcc, rs, __ATOMIC_ACQ_REL);
+        const uint32_t macc = __atomic_or_fetch(&gSpiMAcc, ms, __ATOMIC_ACQ_REL);
+        if ((tacc & GENI_DMA_AHB_ERR) || (racc & GENI_DMA_AHB_ERR) || (macc & GENI_M_ERRORS)) st = 2u;
+        else if ((!has_tx || (tacc & GENI_DMA_DONE)) && (!has_rx || (racc & GENI_DMA_DONE))) st = 1u;
+    }
+    if (st == 1u) return 0;
+    if (st == 2u) return GENI_ERR_IO;
+    native_touch_spi_irq_stats[2] = native_touch_spi_irq_stats[2] + 1;
+    return GENI_ERR_TIMEOUT;
+}
+
+static bool armSpiDmaIrq(Session &s) {
+    if (gSpiIrqArmed) return true;
+    if (!armcpu_spi_attach || !armcpu_spi_mask || !s.se.va || !s.spi.use_dma) return false;
+    if (&armcpu_gic_ready && !__atomic_load_n(&armcpu_gic_ready, __ATOMIC_ACQUIRE)) return false;
+    gSpiSeVa = s.se.va;
+    const int rc = armcpu_spi_attach(TB_SE_INTID, false, spiDmaIrq, nullptr, nullptr, nullptr);
+    native_touch_spi_irq_stats[3] = static_cast<uint32_t>(rc);
+    if (!rc) {
+        armcpu_spi_mask(TB_SE_INTID, true);
+        s.spi.dma.prep_dma = spiPrepDma;
+        s.spi.dma.wait_dma = spiWaitDma;
+        gSpiIrqArmed = true;
+        native_touch_spi_irq_stats[0] = 1;
+        IOLog("UKE TCH: spi dma irq armed intid%u\n", TB_SE_INTID);
+        return true;
+    }
+    if (rc != kIOReturnNotReady) {
+        native_touch_spi_irq_stats[0] = 2;
+        IOLog("UKE TCH: spi dma irq attach-failed intid%u rc%d\n", TB_SE_INTID, rc);
+    }
+    return false;
+}
+
 static void touchIrq(void *) {
-    if (!(gTouchPin[0xc / 4] & 1)) {native_touch_irq_stats[2] = native_touch_irq_stats[2] + 1; return;}
+    if (!gTouchPin || !(gTouchPin[0xc / 4] & 1)) {native_touch_irq_stats[2] = native_touch_irq_stats[2] + 1; return;}
     gTouchPin[0xc / 4] = 0;
     native_touch_irq_stats[1] = native_touch_irq_stats[1] + 1;
     __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
@@ -518,22 +627,39 @@ static bool armTouchIrq(Session &s) {
     gTouchPin[0x8 / 4] = cfg;
     gTouchPin[0xc / 4] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
-    if (!armcpu_spi_attach) {
+    if (!armcpu_spi_share && !armcpu_spi_attach) {
         native_touch_irq_stats[0] = 2; native_touch_irq_stats[3] = 0xffff;
         IOLog("UKE TCH: irq no-attach cfg%08x ctl%08x io%08x st%08x\n",
               gTouchPin[0x8 / 4], gTouchPin[0], gTouchPin[1], gTouchPin[0xc / 4]);
         return false;
     }
-    const int rc = armcpu_spi_attach(TB_TLMM_INTID, false, touchIrq, nullptr, nullptr, nullptr);
+    // Wait for GIC without marking attach failed (KeyboardProbe and BluetoothProbe share TLMM summary SPI 208).
+    if (&armcpu_gic_ready && !__atomic_load_n(&armcpu_gic_ready, __ATOMIC_ACQUIRE)) return false;
+    const int rc = armcpu_spi_share ? armcpu_spi_share(TB_TLMM_INTID, touchIrq, nullptr)
+                                    : armcpu_spi_attach(TB_TLMM_INTID, false, touchIrq, nullptr, nullptr, nullptr);
     native_touch_irq_stats[3] = (uint32_t)rc;
     if (!rc) {gTouchPin[0x8 / 4] = cfg | 1u; native_touch_irq_stats[0] = 1;}   // enable last
-    else native_touch_irq_stats[0] = 2;
+    else if (rc != kIOReturnNotReady) native_touch_irq_stats[0] = 2;
+    else return false;
     // One shot: the register state the handler will see, so a silent line is distinguishable from a
     // misrouted target (ctl mux must be 0 = GPIO, cfg bits 10:8 must be 3 = AP).
     IOLog("UKE TCH: irq %s intid%u rc%d cfg%08x ctl%08x io%08x st%08x\n",
           rc ? "attach-failed" : "armed", TB_TLMM_INTID, rc,
           gTouchPin[0x8 / 4], gTouchPin[0], gTouchPin[1], gTouchPin[0xc / 4]);
     return rc == 0;
+}
+
+extern "C" void native_touch_stats_text(char *out, size_t size) {
+    if (!out || !size) return;
+    snprintf(out, size,
+        "irq=%u/%u/%u/%d spi=%u/%u/%u/%d paused=%u f=%u ok=%u c=%u hid=%u doze=%u/%u/%u/t%u "
+        "cost=w%u/p%u/same%u/bad%u/r%u/proc%u/pu%u/ru%u/cu%u",
+        native_touch_irq_stats[0], native_touch_irq_stats[1], native_touch_irq_stats[2], (int)native_touch_irq_stats[3],
+        native_touch_spi_irq_stats[0], native_touch_spi_irq_stats[1], native_touch_spi_irq_stats[2], (int)native_touch_spi_irq_stats[3],
+        native_touch_paused, native_touch_frames, native_touch_valid, native_touch_contacts, native_touch_hid_reports,
+        native_touch_doze[0], native_touch_doze[1], native_touch_doze[2], native_touch_doze[3],
+        native_touch_cost[0], native_touch_cost[1], native_touch_cost[2], native_touch_cost[3],
+        native_touch_cost[4], native_touch_cost[5], native_touch_cost[6], native_touch_cost[7], native_touch_cost[8]);
 }
 
 static void touchThread(void *, wait_result_t) {
@@ -674,19 +800,76 @@ static void touchThread(void *, wait_result_t) {
             const int gmOk = nvt_set_custom_cmd(&s->chip, 0x0f, 1);
             IOLog("UKE TCH: game_mode=1 ok=%d\n", gmOk);
         }
-        const bool irqArmed = !pollOnly && armTouchIrq(*s);
+        bool irqArmed = !pollOnly && armTouchIrq(*s);
+        bool spiIrqArmed = armSpiDmaIrq(*s);
+        unsigned irqRetryTick = 0;
         uint32_t seen = gTouchIrqEvents;
         uint64_t dozeAfter, lastContact = mach_absolute_time(), lastWake = lastContact;
         nanoseconds_to_absolutetime(3000000000ull, &dozeAfter);
         bool dozeAsked = false;
+        bool justWoke = false;
         struct touch_lid_gate lidGate = TOUCH_LID_GATE_INIT;
         for (;;) {
-            if (irqArmed) {
+            // Retry attaching TLMM GPIO 54 (shared) and GENI SE4 DMA IRQ once ArmCpu finishes GIC bring-up.
+            if (((!irqArmed && !pollOnly && native_touch_irq_stats[0] != 2) ||
+                 (!spiIrqArmed && native_touch_spi_irq_stats[0] != 2)) && (++irqRetryTick & 15) == 0) {
+                if (!irqArmed && !pollOnly && native_touch_irq_stats[0] != 2) {
+                    irqArmed = armTouchIrq(*s);
+                    if (irqArmed) seen = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);
+                }
+                if (!spiIrqArmed && native_touch_spi_irq_stats[0] != 2) spiIrqArmed = armSpiDmaIrq(*s);
+            }
+            // A dark screen or closed cover takes no touches: stop SPI traffic completely until it wakes.
+            const bool screenDark = (uke_screen_is_off && uke_screen_is_off()) ||
+                                    (uke_keyboard_lid_closed && uke_keyboard_lid_closed());
+            if (screenDark) {
+                if (touch_lid_gate_step(&lidGate, true) == TouchLidRelease || native_touch_contacts) {
+                    struct nvt_contact empty[1] = {};
+                    native_touch_contacts = 0;
+                    publish(0, empty);
+                }
+                if (irqArmed && gTouchPin) {
+                    gTouchPin[0x8 / 4] &= ~1u;
+                    gTouchPin[0xc / 4] = 0;
+                    __asm__ volatile("dsb sy" ::: "memory");
+                }
+                native_touch_paused = 1;
+                if (uke_screen_is_off && uke_screen_is_off() && uke_screen_wait) {
+                    uint32_t sw = 0;
+                    (void)uke_screen_wait(0xffffffffu, 1u, &sw);
+                    while ((uke_screen_is_off && uke_screen_is_off()) &&
+                           !(uke_keyboard_lid_closed && uke_keyboard_lid_closed())) {
+                        (void)uke_screen_wait(sw, 5000u, &sw);
+                    }
+                } else {
+                    IOSleep(100);
+                }
+                if ((uke_screen_is_off && uke_screen_is_off()) ||
+                    (uke_keyboard_lid_closed && uke_keyboard_lid_closed())) continue;
+                native_touch_paused = 0;
+                if (irqArmed && gTouchPin) {
+                    gTouchPin[0xc / 4] = 0;
+                    gTouchPin[0x8 / 4] |= 1u;
+                    __asm__ volatile("dsb sy" ::: "memory");
+                }
+                seen = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);
+                lastCounter = 0xffffffffu;
+                lastContact = mach_absolute_time();
+                lastWake = lastContact;
+                dozeAsked = false;
+                justWoke = true;
+                continue;
+            }
+            if (irqArmed && !justWoke) {
+                if (!spiIrqArmed && native_touch_spi_irq_stats[0] != 2) spiIrqArmed = armSpiDmaIrq(*s);
                 assert_wait((event_t)&gTouchIrqEvents, THREAD_UNINT);
                 if (gTouchIrqEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
                 else thread_block(THREAD_CONTINUE_NULL);
                 seen = gTouchIrqEvents;
+                if ((uke_screen_is_off && uke_screen_is_off()) ||
+                    (uke_keyboard_lid_closed && uke_keyboard_lid_closed())) continue;
             }
+            justWoke = false;
             native_touch_cost[0] = native_touch_cost[0] + 1;
             for (;;) {   // every frame that is ready now
                 native_touch_loop_step = 1;

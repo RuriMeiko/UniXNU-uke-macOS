@@ -83,6 +83,84 @@ static int uke_battery_watch_sysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_battery_watch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, uke_battery_watch_sysctl, "I", "");
 
+// The disk (drivers/ShengUfs/NativeUfs.cpp). Writing the first two switches while the disk is in use:
+//   kern.unixnu_ufs_mcq        1: commands go through the controller's eight queues, 0: through its one request list
+//   kern.unixnu_ufs_coherent   1: the controller's memory accesses see the CPU caches, 0: the driver cleans them around every transfer
+//   kern.unixnu_ufs_spin       microseconds a waiting thread polls for its command before it sleeps until the interrupt, 0: sleeps at once
+//   kern.unixnu_ufs_stats      what the driver has counted (native_ufs_stats_text), and the Data disk's requests, MiB and milliseconds
+extern int native_ufs_mcq_get(void);
+extern int native_ufs_mcq_set(int on);
+extern int native_ufs_coherent_get(void);
+extern int native_ufs_coherent_set(int on);
+extern uint32_t native_ufs_get_spin(void);
+extern void native_ufs_set_spin(uint32_t us);
+extern uint32_t native_ufs_get_pipe(void);
+extern void native_ufs_set_pipe(uint32_t v);
+extern uint32_t native_ufs_get_chunk_kb(void);
+extern void native_ufs_set_chunk_kb(uint32_t kb);
+extern int native_ufs_get_desc_en(void);
+extern void native_ufs_set_desc_en(int on);
+extern void native_ufs_stats_text(char *out, size_t size);
+extern void native_touch_stats_text(char *out, size_t size) __attribute__((weak_import));
+extern volatile uint64_t native_data_io_reads, native_data_io_read_bytes, native_data_io_read_ticks;   // drivers/RamBlock
+extern volatile uint64_t native_data_io_writes, native_data_io_write_bytes, native_data_io_write_ticks;
+
+static int uke_ufs_switch_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1)
+    int on = arg2 == 2 ? native_ufs_get_desc_en() : arg2 ? native_ufs_coherent_get() : native_ufs_mcq_get(), changed = 0;
+    const int error = sysctl_io_number(req, on, sizeof on, &on, &changed);
+    if (error || !changed) return error;
+    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    if (arg2 == 2) { native_ufs_set_desc_en(on != 0); return 0; }
+    return (arg2 ? native_ufs_coherent_set(on != 0) : native_ufs_mcq_set(on != 0)) ? EIO : 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_mcq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, uke_ufs_switch_sysctl, "I", "");
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_coherent, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1, uke_ufs_switch_sysctl, "I", "");
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_desc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 2, uke_ufs_switch_sysctl, "I", "");
+
+static int uke_ufs_tune_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1)
+    int v = arg2 == 0 ? (int)native_ufs_get_spin() : arg2 == 1 ? (int)native_ufs_get_pipe() : (int)native_ufs_get_chunk_kb(), changed = 0;
+    const int error = sysctl_io_number(req, v, sizeof v, &v, &changed);
+    if (error || !changed) return error;
+    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    if (arg2 == 0) {
+        if (v < 0 || v > 10000) return EINVAL;
+        native_ufs_set_spin((uint32_t)v);
+    } else if (arg2 == 1) {
+        if (v < 1 || v > 8) return EINVAL;
+        native_ufs_set_pipe((uint32_t)v);
+    } else {
+        if (v < 64 || v > 1024) return EINVAL;
+        native_ufs_set_chunk_kb((uint32_t)v);
+    }
+    return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_spin, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, uke_ufs_tune_sysctl, "I", "");
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_pipe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1, uke_ufs_tune_sysctl, "I", "");
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_chunk_kb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 2, uke_ufs_tune_sysctl, "I", "");
+
+static int uke_ufs_stats_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    char buf[1200] = {0};
+    uint64_t hz;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    native_ufs_stats_text(buf, 1000);
+    const size_t n = strlen(buf);
+    snprintf(buf + n, sizeof buf - n, " data r=%llu/%lluM/%llums w=%llu/%lluM/%llums", native_data_io_reads, native_data_io_read_bytes >> 20,
+        native_data_io_read_ticks * 1000 / hz, native_data_io_writes, native_data_io_write_bytes >> 20, native_data_io_write_ticks * 1000 / hz);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, uke_ufs_stats_sysctl, "A", "");
+
+static int uke_touch_stats_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    char buf[512] = "absent";
+    if (native_touch_stats_text) native_touch_stats_text(buf, sizeof buf);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_touch_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, uke_touch_stats_sysctl, "A", "");
+
 // The video decoder (drivers/QcomIris/kernel/VtHost.cpp):
 //   kern.unixnu_video_fps        frames a second kept of a layered HEVC stream such as the moving wallpapers, 0 = all
 //   kern.unixnu_video_sessions   what it has done and the sessions it holds

@@ -580,22 +580,29 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
     case kAssociate: {
       assoc_parameters a{};
       struct Clear { assoc_parameters &p; ~Clear() { memset(&p, 0, sizeof p); } } clear{a};
-      int error = copy_association(rq, a, kernelBuf); if (error) return error;
-      if (!a.ssid_length || a.ssid_length > 32 || a.key_length > 64) return EINVAL;
+      int error = copy_association(rq, a, kernelBuf);
+      if (error) { log(4, "wifi-net: join-err copy_assoc=%d len=%u", error, rq.req_len); return error; }
+      if (!a.ssid_length || a.ssid_length > 32 || a.key_length > 64) {
+        log(4, "wifi-net: join-err bad-len ssid=%u key=%u", a.ssid_length, a.key_length);
+        return EINVAL;
+      }
       // The station accepts open networks, WPA passphrases and a 32-byte PMK.
       // Do not silently interpret an unknown cipher as a password or an open network.
       if (a.key_length && !((a.key_cipher == 6 && a.key_length == 32) ||
-                            (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63))) return EINVAL;
+                            (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63))) {
+        log(4, "wifi-net: join-err bad-cipher key=%u cipher=%u", a.key_length, a.key_cipher);
+        return EINVAL;
+      }
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
       const bool hasKey = a.key_length != 0 && a.key_length <= 64;
-      if (!gPower) return ENETDOWN;
+      if (!gPower) { log(4, "wifi-net: join-err power-off"); return ENETDOWN; }
       // Consult the physical snapshot too: a just-requested disconnect may not
       // have drained yet, even though getters already report the link as down.
       nw_wifi_status current; nw_wifi_status_get(&current);
       if (current.state >= NW_STA_AUTH) {
         // A matching name does not authenticate the supplied credential.
         // Each explicit request must obtain its own authorization result.
-        log(6, "wifi-net: switching network: draining state %u", current.state);
+        log(4, "wifi-net: switching network: draining state %u", current.state);
         int error = drain_disconnect(); if (error) return error;
         if (!gPower) return ENETDOWN;
       }
@@ -606,13 +613,13 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
       gAssocResult = kAssocPending; gAssocModern = rq.req_len == sizeof(assoc_request27);
       gUserJoin = true; gLinkSuppressed = false;
       __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
-      log(6, "wifi-net: join: layout %u, ssid length %u, bssid given %d, key length %u cipher %u", rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher);
       gKeyed = hasKey; int r = nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
+      log(4, "wifi-net: join: layout %u ssid=%u bssid=%d key=%u cipher=%u klen=%u -> r=%d", rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher, keyLength, r);
       if (!r) sheng_wifi_wake();
       else { gAssocResult = kAssocFailed; __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE); }
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
-    case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
+    case kDisassociate: case kDeauth: log(4, "wifi-net: leave (type %d)", type); disconnect_user(); return 0;
     case kVirtualIfState: {
       static uint32_t gVirtualIfState[5];
       if (rq.req_len != sizeof gVirtualIfState || !rq.req_data) return EINVAL;
@@ -648,7 +655,12 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult), kernelBuf);
   case kSupportedChannels: case kHwSupportedChannels: {
     out.chans.version = 1; unsigned n = 0;
-    static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
+    static const uint16_t known[] = {
+      2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+      5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
+      5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
+      5745, 5765, 5785, 5805, 5825
+    };
     for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
     out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans, kernelBuf); }
   case kScanResult: case kBeaconScanCache: {
@@ -664,10 +676,15 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
       if (nw_wifi_bss_get(static_cast<int>(cursor++), &b)) break;
       if (b.age_ms > kScanResultMaxAgeMs) continue;
       fill_result(out.res, b);
-      // macOS 27.3 scan-result record is 0x8e8 bytes with a continuous-clock timestamp at 0x8d0.
+      // macOS 27.3 CoreWiFi expects a continuous-clock NANOSECOND timestamp at 0x8d0
+      // (it computes age_ms = (now_ns - ts_ns) / 1e6; raw 24 MHz mach_continuous_time ticks
+      // made every BSS appear ~97.6% of uptime old and caused CWFFilteredScanResults to drop all APs!).
       const bool extended = beacon || rq.req_len >= kBeaconResultSize;
       if (extended) {
-        const uint64_t ts = mach_continuous_time();
+        uint64_t tsNs = 0;
+        absolutetime_to_nanoseconds(mach_continuous_time(), &tsNs);
+        const uint64_t ageNs = static_cast<uint64_t>(b.age_ms) * 1000000ULL;
+        const uint64_t ts = tsNs > ageNs ? (tsNs - ageNs) : 0ULL;
         memcpy(out.raw + 0x8d0, &ts, sizeof ts);
       }
       if (!beacon && gResultsShown < 24) {
@@ -687,7 +704,8 @@ int apple80211(bool set, apple80211req &rq, bool kernelBuf = false) {
       out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? st.signal_dbm + 95 : 0;
       const bool extended = rq.req_len >= kBeaconResultSize;
       if (extended) {
-        const uint64_t ts = mach_continuous_time();
+        uint64_t ts = 0;
+        absolutetime_to_nanoseconds(mach_continuous_time(), &ts);
         memcpy(out.raw + 0x8d0, &ts, sizeof ts);
       }
       const size_t replySize = extended ? kBeaconResultSize : sizeof out.res;

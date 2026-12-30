@@ -2,6 +2,7 @@
  * Socket callbacks enqueue; this file executes only on the wireless worker. */
 #include "lx_pci.h"
 #include <net/cfg80211.h>
+#include <net/mac80211.h>
 #include "cfg80211/core.h"
 #include "cfg80211/rdev-ops.h"
 #include "cfg80211/nl80211.h"
@@ -17,6 +18,25 @@ static bool sa_query_registered;
 static bool radio_enabled = true;
 struct bss_snapshot { struct bss_snapshot *next; size_t length; u8 bytes[]; };
 static struct bss_snapshot *snapshot;
+
+#ifdef NW_PLATFORM_AHB
+struct ath11k;
+extern void ath11k_mac_11d_scan_stop(struct ath11k *ar);
+/* In ath11k (WCN6750 AHB), dev_open -> add_interface arms state_11d = PREPARING
+ * and queues regd channel_update_work, which blocks wait_for_completion_timeout
+ * for ATH11K_SCAN_TIMEOUT_HZ (20s) on completed_11d_scan. In our cooperative
+ * single-threaded lx_pump() loop, that 20s wait starves nw_mainline_run(),
+ * preventing JOIN_REQUEST (op 264) from ever reaching wpa_supplicant before
+ * airportd's 10s -3905 timeout. Clearing PREPARING right after dev_open lets
+ * channel_update_work finish immediately without stalling the control loop. */
+static void stop_11d_after_open(struct net_device *dev) {
+  if (!dev || !dev->ieee80211_ptr || !dev->ieee80211_ptr->wiphy) return;
+  struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(dev->ieee80211_ptr->wiphy);
+  if (hw && hw->priv) ath11k_mac_11d_scan_stop((struct ath11k *)hw->priv);
+}
+#else
+static void stop_11d_after_open(struct net_device *dev) { (void)dev; }
+#endif
 
 void nw_cfg80211_observe(const struct nw_cfg80211_observer *value) {
   if (value) observer = *value; else memset(&observer, 0, sizeof(observer));
@@ -385,6 +405,7 @@ static int native_request(void *unused, uint64_t session, const struct nw_contro
   /* ndo_open and netdev notifiers take the wiphy mutex internally. */
   int result = radio_enabled ? dev_open(primary, NULL) : 0;
   if (!result) {
+    if (radio_enabled) stop_11d_after_open(primary);
     wiphy_lock(&rdev->wiphy);
     result = request_locked(rdev, request, reply);
     wiphy_unlock(&rdev->wiphy);
@@ -418,7 +439,9 @@ int nw_cfg80211_begin_attempt(void) {
   rtnl_lock();
   if (!owner || !primary) { rtnl_unlock(); return -ENOTCONN; }
   if (!radio_enabled) { rtnl_unlock(); return -ERFKILL; }
-  int result = dev_open(primary, NULL); rtnl_unlock();
+  int result = dev_open(primary, NULL);
+  if (!result) stop_11d_after_open(primary);
+  rtnl_unlock();
   return result;
 }
 int nw_cfg80211_set_power(int enabled) {
@@ -429,7 +452,10 @@ int nw_cfg80211_set_power(int enabled) {
   if (!enabled) { radio_enabled = false; dev_close(primary); }
   generation++; snapshot_free();
   int result = enabled ? dev_open(primary, NULL) : 0;
-  if (enabled) radio_enabled = result == 0;
+  if (enabled) {
+    radio_enabled = result == 0;
+    if (!result) stop_11d_after_open(primary);
+  }
   rtnl_unlock(); return result;
 }
 static void ready(struct work_struct *work) {

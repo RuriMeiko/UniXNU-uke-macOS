@@ -64,6 +64,7 @@ static constexpr uint32_t kMcqMaxEntries     = 33U;
 static constexpr uint32_t kMcqEntryBytes     = 32U;
 static constexpr uint32_t kMcqEntryDwords    = 8U;
 static constexpr uint64_t kMcqCqeUcdBaMask   = ~0x7fULL;      // bits [63:7] = UCD phys addr, [4:0] = SQ ID
+static constexpr uint8_t  kMcqCqeOcsMask     = 0x0fU;         // the status proper, as in a request descriptor
 
 struct UfsMcqCqe {
   uint64_t ucdBaseAddr;
