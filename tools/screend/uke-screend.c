@@ -121,8 +121,12 @@ static int displayAsleep(void) {
 static uint64_t uptimeNs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static _Atomic uint64_t gWakeGraceUntil;
 static _Atomic uint64_t gSleepGraceUntil;
+static _Atomic uint32_t gOffGen;
+static _Atomic int gLastDisplayAsleep;
 static _Atomic int gIdleOff;
 static _Atomic int gActivityOn;
+
+static void wakeMacDisplay(const char *reason);
 
 static int procExists(const char *name) {
     pid_t pids[4096];
@@ -135,11 +139,9 @@ static int procExists(const char *name) {
 }
 
 static char gSelf[PROC_PIDPATHINFO_MAXSIZE];
-static void lockAndSleep(void) {
-    // Hold off follow()'s "on: macOS, activity" while switching to LoginWindow and waiting for
-    // pmset displaysleepnow (async) to put CGDisplay to sleep; otherwise a transient activity
-    // notice bounces kern.unixnu_screen_off back to 0 right before powerd blanks the display.
-    atomic_store(&gSleepGraceUntil, uptimeNs() + 8ull * NSEC_PER_SEC);
+static void lockAndSleep(uint32_t myGen) {
+    // Hold off follow()'s activity sync while locking & sleeping display.
+    atomic_store(&gSleepGraceUntil, uptimeNs() + 4ull * NSEC_PER_SEC);
     const int useOpd = hasOpdUnlock();
     struct stat st;
     if (stat("/dev/console", &st) == 0 && st.st_uid != 0) {   // 0: nobody is logged in (already at loginwindow)
@@ -149,45 +151,43 @@ static void lockAndSleep(void) {
         char *argv[] = {"/bin/launchctl", "asuser", uid, "/usr/bin/sudo", "-u", user, gSelf, useOpd ? "-O" : "-L", NULL};
         if (run(argv) != 0) say("the session would not lock", "");
         if (useOpd) {
-            // Wait for SecurityAgentHelper (OPDUnlockPlugin) to finish initializing & presenting its UI
-            // while hardware backlight is already dark; otherwise its window activation wakes CGDisplay
-            // right after displaysleepnow. Abort immediately if the user pressed power to wake.
+            // Brief wait for SecurityAgentHelper (OPDUnlockPlugin) to spawn while backlight is dark.
+            // Poll at 20ms and abort immediately if the user pressed power to wake.
             int sawHelper = 0;
-            for (int i = 0; i < 60; ++i) {   // up to 3.0s
-                if (!getScreenOff()) return;
+            for (int i = 0; i < 75; ++i) {   // up to 1.5s
+                if (atomic_load(&gOffGen) != myGen || !getScreenOff()) return;
                 if (procExists("SecurityAgentHelper-arm64")) { sawHelper = 1; break; }
-                usleep(50000);
+                usleep(20000);
             }
-            const int settle = sawHelper ? 14 : 6;   // +700ms after SecurityAgentHelper spawns
+            const int settle = sawHelper ? 10 : 4;   // +200ms after SecurityAgentHelper spawns
             for (int i = 0; i < settle; ++i) {
-                if (!getScreenOff()) return;
-                usleep(50000);
+                if (atomic_load(&gOffGen) != myGen || !getScreenOff()) return;
+                usleep(20000);
             }
         }
     }
-    if (!getScreenOff()) return;
-    // Put macOS display to sleep and confirm it stays asleep for 1s (re-sleeping once if LoginWindow UI
-    // activation transiently woke it right after displaysleepnow).
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        if (!getScreenOff()) return;
-        atomic_store(&gSleepGraceUntil, uptimeNs() + 5ull * NSEC_PER_SEC);
-        char *argv[] = {"/usr/bin/pmset", "displaysleepnow", NULL};
-        if (run(argv) != 0) say("the display would not sleep", "");
-        int asleepTicks = 0;
-        for (int i = 0; i < 60; ++i) {   // up to 3.0s
-            if (!getScreenOff()) return;
-            if (displayAsleep()) {
-                if (++asleepTicks >= 20) break;   // stably asleep for 1.0s
-            } else {
-                if (asleepTicks > 0) break;       // woke back up transiently -> retry once
-            }
-            usleep(50000);
+    if (atomic_load(&gOffGen) != myGen || !getScreenOff()) return;
+    atomic_store(&gSleepGraceUntil, uptimeNs() + 3ull * NSEC_PER_SEC);
+    char *argv[] = {"/usr/bin/pmset", "displaysleepnow", NULL};
+    if (run(argv) != 0) say("the display would not sleep", "");
+    // If user pressed power while pmset displaysleepnow was spawning, immediately re-wake!
+    if (atomic_load(&gOffGen) != myGen || !getScreenOff()) {
+        wakeMacDisplay("power key (canceled displaysleep)");
+        return;
+    }
+    // Wait briefly (up to 1.2s) for CGDisplayIsAsleep to latch so gLastDisplayAsleep tracks it cleanly.
+    for (int i = 0; i < 60; ++i) {
+        if (atomic_load(&gOffGen) != myGen || !getScreenOff()) {
+            wakeMacDisplay("power key (fast wake)");
+            return;
         }
-        if (asleepTicks >= 20) break;
+        if (displayAsleep()) {
+            atomic_store(&gLastDisplayAsleep, 1);
+            break;
+        }
+        usleep(20000);
     }
-    if (displayAsleep()) {
-        atomic_store(&gSleepGraceUntil, uptimeNs() + 500ull * NSEC_PER_MSEC);
-    }
+    atomic_store(&gSleepGraceUntil, uptimeNs() + 300ull * NSEC_PER_MSEC);
 }
 
 // macOS turned its display off (idle or lock-screen timeout) or on (activity) by itself: the kernel's state follows.
@@ -199,6 +199,7 @@ static void follow(void) {
     uint64_t active = 1;
     notify_get_state(gActivity, &active);
     const int asleep = displayAsleep();
+    const int wasAsleep = atomic_exchange(&gLastDisplayAsleep, asleep);
     int off = 0;
     size_t len = sizeof off;
     if (sysctlbyname("kern.unixnu_screen_off", &off, &len, NULL, 0) != 0) return;
@@ -209,7 +210,9 @@ static void follow(void) {
         atomic_store(&gIdleOff, 1);
         setInt("kern.unixnu_screen_off", 1);
         say("off", "macOS, idle");
-    } else if (!asleep && off && !inSleepGrace) {
+    } else if (!asleep && wasAsleep && off && !inSleepGrace) {
+        // Edge-triggered: only wake backlight on real macOS display 1->0 transition,
+        // never because pmset displaysleepnow was resisted by an assertion.
         atomic_store(&gActivityOn, 1);
         setInt("kern.unixnu_screen_off", 0);
         say("on", "macOS, activity");
@@ -312,16 +315,29 @@ static int systemSleep(io_connect_t pm) {
 
 static void wakeMacDisplay(const char *reason) {
     static IOPMAssertionID wakeId = 0;
+    atomic_fetch_add(&gOffGen, 1u);
     atomic_store(&gSleepGraceUntil, 0);
     atomic_store(&gWakeGraceUntil, uptimeNs() + 5ull * NSEC_PER_SEC);
     IOPMAssertionDeclareUserActivity(CFSTR("uke-screend: power key"), kIOPMUserActiveLocal, &wakeId);
+    // Nudge WindowServer's HID event stream immediately so display-wake does not wait for powerd's timer.
+    CGEventRef ev = CGEventCreate(NULL);
+    if (ev) {
+        CGPoint pt = CGEventGetLocation(ev);
+        CFRelease(ev);
+        CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+        if (move) {
+            CGEventPost(kCGHIDEventTap, move);
+            CFRelease(move);
+        }
+    }
     say("on", reason);
-    // Retry briefly if powerd/WindowServer is still transitioning out of display sleep.
-    for (int i = 0; i < 10 && displayAsleep(); ++i) {
-        usleep(150000);
+    // Fast 20ms retry (instead of 150ms) if powerd/WindowServer is still transitioning out of display sleep.
+    for (int i = 0; i < 30 && displayAsleep(); ++i) {
+        usleep(20000);
         if (getScreenOff()) break;
         IOPMAssertionDeclareUserActivity(CFSTR("uke-screend: power key"), kIOPMUserActiveLocal, &wakeId);
     }
+    atomic_store(&gLastDisplayAsleep, displayAsleep());
 }
 
 static void *watch(void *unused) {
@@ -340,10 +356,9 @@ static void *watch(void *unused) {
                 }
                 if (!displayAsleep()) {   // normal power-key off while display was lit
                     say("off", "power key");
-                    dispatch_sync(gQueue, ^{ lockAndSleep(); });
-                    // Refresh state in case the user pressed power to wake during lockAndSleep().
-                    screenWait(~0u, 1, &state);
-                    if (!(state & 1u)) wakeMacDisplay("power key");
+                    const uint32_t myGen = atomic_fetch_add(&gOffGen, 1u) + 1u;
+                    // Run lockAndSleep asynchronously so watch() stays IMMEDIATELY responsive to power-on!
+                    dispatch_async(gQueue, ^{ lockAndSleep(myGen); });
                 } else {
                     // Display was already asleep while screen_off had lagged at 0:
                     // the user pressed power to WAKE a dark screen, not keep it dark.
