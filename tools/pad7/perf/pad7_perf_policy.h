@@ -63,14 +63,14 @@ typedef struct {
 // The case is what a hand feels, and it follows the battery (the largest term of Xiaomi's own case estimate), not the GPU die: the die
 // passes 68 C within seconds of an animation and falls back as fast. So the battery decides, and the die only when it stays very hot.
 enum {
-    PAD7_BATT_WARM_ENTER = 400,  // 40.0 C
-    PAD7_BATT_WARM_EXIT  = 385,
-    PAD7_BATT_HOT_ENTER  = 430,  // 43.0 C
-    PAD7_BATT_HOT_EXIT   = 415,
-    PAD7_TEMP_WARM_ENTER = 820,  // 82.0 C
-    PAD7_TEMP_WARM_EXIT  = 740,
-    PAD7_TEMP_HOT_ENTER  = 880,  // 88.0 C, before the kernel cuts the clocks by itself at 90
-    PAD7_TEMP_HOT_EXIT   = 800,
+    PAD7_BATT_WARM_ENTER = 435,  // 43.5 C (avoid throttling on normal 39-40 C USB charging warmth)
+    PAD7_BATT_WARM_EXIT  = 415,
+    PAD7_BATT_HOT_ENTER  = 465,  // 46.5 C
+    PAD7_BATT_HOT_EXIT   = 445,
+    PAD7_TEMP_WARM_ENTER = 850,  // 85.0 C
+    PAD7_TEMP_WARM_EXIT  = 770,
+    PAD7_TEMP_HOT_ENTER  = 900,  // 90.0 C, before the kernel cuts the clocks by itself
+    PAD7_TEMP_HOT_EXIT   = 820,
     PAD7_HZ_DWELL_MS     = 5000, // minimum ms between 120 <-> 144 switches
     PAD7_LOW_BATT_PCT    = 20,
     PAD7_SCHED_PLACE     = 59,   // kern.unixnu_sched_place: the core placement measured best (overview 76 fps against 65 with 3)
@@ -229,13 +229,12 @@ static inline Pad7PerfTarget pad7_perf_step(Pad7PerfState *st, const Pad7PerfInp
         break;
     }
 
-    // Gentle thermal backoff prevents hitting abrupt hardware throttling.
+    // Gentle thermal backoff prevents hitting abrupt hardware throttling without choking GPU responsiveness in WARM.
     if (st->thermal == PAD7_THERMAL_WARM) {
-        if (out.frame_pct > 55) out.frame_pct = 55;
-        if (out.hold_ms > 50) out.hold_ms = 50;
-        if (out.touch_ms > 180) out.touch_ms = 180;
-        if (out.cpu_cap_pct > 80) out.cpu_cap_pct = 80;
-        out.gpu_eco = 1;
+        if (out.frame_pct > 70) out.frame_pct = 70;
+        if (out.hold_ms > 100) out.hold_ms = 100;
+        if (out.touch_ms > 300) out.touch_ms = 300;
+        if (out.cpu_cap_pct > 85) out.cpu_cap_pct = 85;
     } else if (st->thermal == PAD7_THERMAL_HOT) {
         want_hz = 120;
         out.touch_ms = 80;

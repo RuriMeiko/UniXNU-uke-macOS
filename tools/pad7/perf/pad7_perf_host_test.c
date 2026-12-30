@@ -62,42 +62,42 @@ int main(void) {
     t = pad7_perf_step(&st, &in);
     CHECK(t.thermal == PAD7_THERMAL_NORMAL && t.panel_hz == 144);
 
-    // Hysteresis on the battery: enter WARM at 40.0C, stay WARM at 39.0C, exit at 38.5C. The rate changes once in 5 s at most.
-    in.now_ms = 14000; in.batt_temp_dC = 400;
+    // Hysteresis on the battery: enter WARM at 43.5C, stay WARM at 42.0C, exit at 41.5C. The rate changes once in 5 s at most.
+    in.now_ms = 14000; in.batt_temp_dC = 435;
     st.last_hz_change_ms = 12000;
     t = pad7_perf_step(&st, &in);
     CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 144);
     in.now_ms = 18000;
     t = pad7_perf_step(&st, &in);
-    CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 120 && t.frame_pct <= 55);
+    CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 120 && t.frame_pct <= 70);
 
-    in.now_ms = 24000; in.batt_temp_dC = 390;
+    in.now_ms = 24000; in.batt_temp_dC = 420;
     t = pad7_perf_step(&st, &in);
     CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 120);
 
-    in.now_ms = 30000; in.batt_temp_dC = 385;
+    in.now_ms = 30000; in.batt_temp_dC = 415;
     t = pad7_perf_step(&st, &in);
     CHECK(t.thermal == PAD7_THERMAL_NORMAL && t.panel_hz == 144);
 
     // One sensor that cannot be read leaves the decision to the other; without both the tier stays
     const Pad7ThermalTier N = PAD7_THERMAL_NORMAL, W = PAD7_THERMAL_WARM, H = PAD7_THERMAL_HOT;
-    CHECK(tierAfter(N, N, INT32_MIN, 430) == H);
-    CHECK(tierAfter(N, N, 880, INT32_MIN) == H);
+    CHECK(tierAfter(N, N, INT32_MIN, 465) == H);
+    CHECK(tierAfter(N, N, 900, INT32_MIN) == H);
     CHECK(tierAfter(N, W, INT32_MIN, INT32_MIN) == W);
-    CHECK(tierAfter(N, H, 500, 416) == H);
-    CHECK(tierAfter(N, H, 500, 415) == W);
+    CHECK(tierAfter(N, H, 500, 446) == H);
+    CHECK(tierAfter(N, H, 500, 445) == W);
     CHECK(tierAfter(N, H, 500, 330) == N);
-    // A hot die that has cooled down leaves a battery at 39 C where it was: never warm
-    CHECK(tierAfter(H, N, 700, 390) == N);
-    CHECK(tierAfter(H, W, 700, 390) == W);
+    // A hot die that has cooled down leaves a battery at 42 C where it was: never warm
+    CHECK(tierAfter(H, N, 700, 420) == N);
+    CHECK(tierAfter(H, W, 700, 420) == W);
 
     // 4. HOT safety override: even MAX mode drops to 120 Hz immediately (bypassing dwell!)
-    in.mode = PAD7_MODE_MAX; in.now_ms = 31000; in.gpu_temp_dC = 885;
+    in.mode = PAD7_MODE_MAX; in.now_ms = 31000; in.gpu_temp_dC = 905;
     t = pad7_perf_step(&st, &in);
     CHECK(t.thermal == PAD7_THERMAL_HOT && t.panel_hz == 120 && t.frame_pct == 35 && t.touch_ms == 80);
 
-    // Cooling down to 79C moves HOT -> WARM, then <=74C restores NORMAL -> 144 Hz in MAX
-    in.now_ms = 36500; in.gpu_temp_dC = 790;
+    // Cooling down to 81C moves HOT -> WARM, then <=77C restores NORMAL -> 144 Hz in MAX
+    in.now_ms = 36500; in.gpu_temp_dC = 810;
     t = pad7_perf_step(&st, &in);
     CHECK(t.thermal == PAD7_THERMAL_WARM && t.panel_hz == 144);
 
