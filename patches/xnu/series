@@ -285,6 +285,16 @@ zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 ../exp-16k/uke-sm7675-pipeline-cores.patch
 ../exp-16k/uke-sm7675-place-default.patch
 
+# Upstream UniXNU/caihong + SM7675 daily42 extreme-performance & stability pack:
+# - macos-perf-strip-dev-overhead: strip ubsan_minimal, lock_stats, iokitstats, iotracking,
+#   config_iotrace, config_memory_microstackshot, importance_trace + skip precise user/kernel time.
+# - macos-gpu-bundles-sandbox-map: fast O(1) sandbox read/mmap access to /Library/GPUBundles.
+# - macos-locationd-state-deadlock: fix macOS 27.3 locationd AB-BA deadlock freezing WiFiAgent.
+# - macos-materialize-library-apple: materialize /Library/Apple on macOS 27.3.
+# - opd2404-pmap-batch-wimg-flush: flush PoC dcache on cacheable->WCOMB IOSurface batch transitions.
+# - uke-sm7675-el1-ssbs2: enable FEAT_SSBS2 (SCTLR_DSSBS + PSR64_SSBS_KRN_DEFAULT) on SM7675 EL1.
+../xnu-12377/macos-locationd-state-deadlock.patch
+
 # UniXNU/AppleAuthStore macOS 27.3 compatibility: opt-in dylib injection (only activates
 # when /Library/Application Support/UniXNU/AppleAuthStore/libunixnu_apple_auth_store.dylib
 # exists on the persistent Data volume; boot-args macos-auth-compat=0 / macos-store-compat=0
@@ -296,3 +306,9 @@ zzzzzzzzzz-sheng-sigp-reinit-assert.patch
 # in vfs_getattr() so App Store (Xcode), PackageKit, and Finder see full Data volume
 # free space instead of the ~2.9 GB sealed System Cryptex DMG.
 ../xnu-12377/macos-rootfs-statfs-data-space.patch
+
+../xnu-12377/macos-perf-strip-dev-overhead.patch
+../xnu-12377/macos-gpu-bundles-sandbox-map.patch
+../xnu-12377/macos-materialize-library-apple.patch
+../xnu-12377/opd2404-pmap-batch-wimg-flush.patch
+../exp-16k/uke-sm7675-el1-ssbs2.patch

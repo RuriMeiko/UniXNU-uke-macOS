@@ -1,0 +1,57 @@
+Enable ARMv8.5/v9.2 FEAT_SSBS2 (EL1 + EL0 speculative store bypass safe) on SM7675.
+
+Cortex-X4, Cortex-A720, and Cortex-A520 on SM7675 all implement FEAT_SSBS2
+(ID_AA64PFR1_EL1.SSBS == 2). Without HAS_ARM_FEAT_SSBS2, XNU leaves
+SCTLR_EL1.DSSBS=0 and PSR64_SSBS_KRN_DEFAULT=0, forcing speculative store
+bypass mitigation on every kernel syscall, Mach IPC trap, and page fault.
+Enabling HAS_ARM_FEAT_SSBS2 sets SCTLR_DSSBS_DEFAULT=SCTLR_DSSBS and
+PSR64_SSBS_KRN_DEFAULT=PSR64_SSBS_64, while cswitch.s saves/restores SSBS
+guarded dynamically by gARM_FEAT_SSBS.
+
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -25,5 +25,6 @@
+ #define __ARM_16K_PG__            1
+ #define __ARM_V8_CRYPTO_EXTENSIONS__ 1
+ #undef  __ARM64_PMAP_SUBPAGE_L1__
++#define HAS_ARM_FEAT_SSBS2        1
+ 
+ /* Native ARMv8.1+ targets select PAN explicitly; the original A53 target has none. */
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -718,8 +718,12 @@
+ #define SCTLR_EIS_DEFAULT         (0)
+ #define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
+ #else
+ #define SCTLR_EIS_DEFAULT         (SCTLR_EIS)
++#if HAS_ARM_FEAT_SSBS2
++#define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
++#else
+ #define SCTLR_DSSBS_DEFAULT       (0)
++#endif
+ #endif
+ 
+ #if ERET_IS_NOT_CONTEXT_SYNCHRONIZING
+diff --git a/osfmk/arm64/cswitch.s b/osfmk/arm64/cswitch.s
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -64,7 +64,7 @@
+ 	ldrh	w$1, [x$1, EXT(gARM_FEAT_SSBS)@pageoff]
+ 	cbz		x$1, 1f
+ #endif
+-	mrs		x$1, SSBS
++	mrs		x$1, S3_3_C4_C2_6
+ 	lsr     x$1, x$1, #0 + PSR64_SSBS_SHIFT_64
+ 	strb	w$1, [$0, SS64_KERNEL_SSBS]
+ 1:
+@@ -133,7 +133,7 @@
+ #endif // APPLEVIRTUALPLATFORM
+ 	ldrb	w$1, [$0, SS64_KERNEL_SSBS]
+ 	lsl     x$1, x$1, #0 + PSR64_SSBS_SHIFT_64
+-	msr		SSBS, x$1
++	msr		S3_3_C4_C2_6, x$1
+ 1:
+ #endif // HAS_ARM_FEAT_SSBS2
+ #if HAS_MTE
