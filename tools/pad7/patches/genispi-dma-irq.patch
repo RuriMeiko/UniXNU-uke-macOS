@@ -1,0 +1,107 @@
+diff --git a/GeniSpi.c b/GeniSpi.c
+index ec6705c..6f5abf2 100644
+--- a/GeniSpi.c
++++ b/GeniSpi.c
+@@ -238,6 +238,7 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
+     wr(s, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
+     wr(s, SE_DMA_TX_IRQ_CLR, 0xffffffffu);
+     wr(s, SE_DMA_RX_IRQ_CLR, 0xffffffffu);
++    if (d->prep_dma) d->prep_dma(d->ctx, tx != NULL, rx != NULL, len);
+     wr(s, SE_GENI_M_CMD0, (cmd << GENI_M_OPCODE_SHIFT) | (keep_cs ? GENI_M_PARAM_FRAGMENTATION : 0));
+     // geni_se_rx_init_dma / geni_se_tx_init_dma: the LEN write starts each direction.
+     if (rx) {
+@@ -254,18 +255,23 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
+         wr(s, SE_DMA_TX_ATTR, GENI_DMA_TX_ATTR_EOT_BUF);
+         wr(s, SE_DMA_TX_LEN, (uint32_t)len);
+     }
+-    int tx_done = !tx, rx_done = !rx, status = GENI_ERR_TIMEOUT;
+-    for (unsigned n = 0; n < s->poll_limit; n++) {
+-        uint32_t ts = tx ? rd(s, SE_DMA_TX_IRQ_STAT) : 0, rs = rx ? rd(s, SE_DMA_RX_IRQ_STAT) : 0;
+-        uint32_t ms = rd(s, SE_GENI_M_IRQ_STATUS);
+-        if (ts) wr(s, SE_DMA_TX_IRQ_CLR, ts);
+-        if (rs) wr(s, SE_DMA_RX_IRQ_CLR, rs);
+-        if (ms) wr(s, SE_GENI_M_IRQ_CLEAR, ms);
+-        if ((ts & GENI_DMA_AHB_ERR) || (rs & GENI_DMA_AHB_ERR) || (ms & GENI_M_ERRORS)) { status = GENI_ERR_IO; break; }
+-        if (ts & GENI_DMA_DONE) tx_done = 1;
+-        if (rs & GENI_DMA_DONE) rx_done = 1;
+-        if (tx_done && rx_done) { status = 0; break; }
+-        if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
++    int status = 1;
++    if (d->wait_dma) status = d->wait_dma(d->ctx, tx != NULL, rx != NULL, len);
++    if (status > 0) {
++        int tx_done = !tx, rx_done = !rx;
++        status = GENI_ERR_TIMEOUT;
++        for (unsigned n = 0; n < s->poll_limit; n++) {
++            uint32_t ts = tx ? rd(s, SE_DMA_TX_IRQ_STAT) : 0, rs = rx ? rd(s, SE_DMA_RX_IRQ_STAT) : 0;
++            uint32_t ms = rd(s, SE_GENI_M_IRQ_STATUS);
++            if (ts) wr(s, SE_DMA_TX_IRQ_CLR, ts);
++            if (rs) wr(s, SE_DMA_RX_IRQ_CLR, rs);
++            if (ms) wr(s, SE_GENI_M_IRQ_CLEAR, ms);
++            if ((ts & GENI_DMA_AHB_ERR) || (rs & GENI_DMA_AHB_ERR) || (ms & GENI_M_ERRORS)) { status = GENI_ERR_IO; break; }
++            if (ts & GENI_DMA_DONE) tx_done = 1;
++            if (rs & GENI_DMA_DONE) rx_done = 1;
++            if (tx_done && rx_done) { status = 0; break; }
++            if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
++        }
+     }
+     s->last_tx_in = tx ? rd(s, SE_DMA_TX_LEN_IN) : 0;
+     s->last_rx_in = rx ? rd(s, SE_DMA_RX_LEN_IN) : 0;
+diff --git a/GeniSpi.h b/GeniSpi.h
+index f2fdcc9..c749339 100644
+--- a/GeniSpi.h
++++ b/GeniSpi.h
+@@ -204,6 +204,11 @@ struct geni_spi {
+         uint8_t *tx_virt, *rx_virt;
+         uint64_t tx_phys, rx_phys;
+         size_t size;
++        // Optional interrupt-driven completion for large DMA transfers (NULL = always poll).
++        // prep_dma runs before the DMA LEN registers are written; wait_dma returns 0 on success,
++        // GENI_ERR_IO / GENI_ERR_TIMEOUT on failure, or > 0 to fall back to the poll loop.
++        void (*prep_dma)(void *ctx, int has_tx, int has_rx, size_t len);
++        int (*wait_dma)(void *ctx, int has_tx, int has_rx, size_t len);
+     } dma;
+     int allow_fifo_disabled;            // try FIFO mode even when FIFO_IF_DISABLE is set (the Linux fallback when no GPI channel exists)
+ };
+diff --git a/Test/geni-spi.c b/Test/geni-spi.c
+index 7fd0b80..56e6f82 100644
+--- a/Test/geni-spi.c
++++ b/Test/geni-spi.c
+@@ -175,6 +175,18 @@ static void clean(void *c, void *v, size_t l) { (void)c; (void)v; (void)l; cache
+ static void clean_inval(void *c, void *v, size_t l) { (void)c; (void)v; (void)l; cache.clean_inval++; }
+ static void inval(void *c, void *v, size_t l) { (void)c; (void)v; (void)l; cache.inval++; }
+ 
++static struct { struct sim *m; unsigned preps, waits, handled; int force_rc; } dma_wait_ctx;
++static void test_prep_dma(void *c, int ht, int hr, size_t len) { (void)c; (void)ht; (void)hr; (void)len; dma_wait_ctx.preps++; }
++static int test_wait_dma(void *c, int ht, int hr, size_t len) {
++    (void)c; dma_wait_ctx.waits++;
++    if (dma_wait_ctx.force_rc < 0) return dma_wait_ctx.force_rc;
++    if (len < 256) return 1;
++    dma_wait_ctx.handled++;
++    if (ht) dma_wait_ctx.m->dma_tx_stat = 0;
++    if (hr) dma_wait_ctx.m->dma_rx_stat = 0;
++    return 0;
++}
++
+ static void fill(uint8_t *b, size_t n, unsigned seed) { for (size_t i = 0; i < n; i++) b[i] = (uint8_t)(seed + i * 7 + (i >> 3)); }
+ 
+ int main(void) {
+@@ -288,6 +300,19 @@ int main(void) {
+         CHECK(m.writes_cancel == 1 && m.writes_abort == 1 && m.fsm_rst == 2);
+         m.stuck = 0;
+         fill(tx, 12, 1); CHECK(geni_spi_transfer(&s, tx, rx, 12, 0) == 0);
++        // Optional interrupt-driven DMA callbacks (prep_dma / wait_dma): fallback (<256), handled (>=256), and error
++        dma_wait_ctx.m = &m; dma_wait_ctx.preps = dma_wait_ctx.waits = dma_wait_ctx.handled = 0; dma_wait_ctx.force_rc = 0;
++        s.dma.prep_dma = test_prep_dma; s.dma.wait_dma = test_wait_dma;
++        fill(tx, 32, 9); memset(rx, 0, sizeof rx);
++        CHECK(geni_spi_transfer(&s, tx, rx, 32, 0) == 0 && dma_wait_ctx.preps == 1 && dma_wait_ctx.waits == 1 && dma_wait_ctx.handled == 0);
++        for (size_t i = 0; i < 32; i++) CHECK(rx[i] == slave(tx[i], i));
++        fill(tx, 512, 13); memset(rx, 0, sizeof rx);
++        CHECK(geni_spi_transfer(&s, tx, rx, 512, 0) == 0 && dma_wait_ctx.preps == 2 && dma_wait_ctx.waits == 2 && dma_wait_ctx.handled == 1);
++        for (size_t i = 0; i < 512; i++) CHECK(rx[i] == slave(tx[i], i));
++        dma_wait_ctx.force_rc = GENI_ERR_IO;
++        CHECK(geni_spi_transfer(&s, tx, rx, 512, 0) == GENI_ERR_IO);
++        dma_wait_ctx.force_rc = 0;
++        s.dma.prep_dma = 0; s.dma.wait_dma = 0;
+     }
+     printf("PASS: GeniSpi init, clock, mode, packing, PIO and SE DMA transfers (%zu PIO lengths) against the register model\n", sizeof lens / sizeof *lens);
+     return 0;

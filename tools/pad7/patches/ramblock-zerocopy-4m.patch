@@ -1,0 +1,506 @@
+diff --git a/DirectDisk.h b/DirectDisk.h
+index acc3066..414d072 100644
+--- a/DirectDisk.h
++++ b/DirectDisk.h
+@@ -6,8 +6,12 @@
+ //   Buf: uint64_t read(uint64_t at, void *p, uint64_t n)        bytes of the request buffer (the data of a write)
+ //        uint64_t copy(uint64_t at, const void *p, uint64_t n)  bytes into the request buffer (the data of a read)
+ //   Store: bool read(block, count, dst); bool write(block, count, src)   (PersistOverlay.h's Ops)
+-// `stage` is stagePages * 4096 bytes, owned by this call. Returns the bytes completed; *storeError is set when the store refused or
+-// failed (a short copy by the buffer is not a store error).
++// Optional fast paths on Store:
++//   int64_t readDesc(block, count, bufOffset)   >0 blocks read straight into caller RAM (zero copy), 0 fall back, <0 store error
++//   int64_t writeDesc(block, count, bufOffset)  >0 blocks written straight from caller RAM (zero copy), 0 fall back, <0 store error
++//   bool readv(const DirectRun *runs, unsigned count)   pipelined stage-buffer reads
++//   uint8_t *acquireStage()                             lazy stage acquisition when `stage` passed in is null
++//   unsigned acquireExtras(uint8_t **out, unsigned max) lazy extra stages for readv fallback
+ // Concurrency: reads need no lock. A write writes its pages, then calls commit(index, count), which must run Overlay::commitRun
+ // serialized against every other commit and flush; the caller also keeps writes to the same pages from overlapping (a partial page
+ // is read, merged and written back). The form without `commit` commits directly, for a caller that serializes all I/O.
+@@ -15,26 +19,115 @@
+ #include "SeedDisk.h"
+ #include "PersistOverlay.h"
+ 
++struct DirectRun { uint64_t block; uint32_t count; uint8_t *dst; };
++static constexpr unsigned kDirectMaxExtra = 7;
++static constexpr uint32_t kDirectMaxDescPages = 1024;   // 4 MiB per direct zero-copy run
++
++template<class T> struct DirectHasReadv {
++  template<class U> static char test(decltype(&U::readv));
++  template<class U> static long test(...);
++  static constexpr bool value = sizeof(test<T>(nullptr)) == 1;
++};
++template<class T> struct DirectHasReadDesc {
++  template<class U> static char test(decltype(&U::readDesc));
++  template<class U> static long test(...);
++  static constexpr bool value = sizeof(test<T>(nullptr)) == 1;
++};
++template<class T> struct DirectHasWriteDesc {
++  template<class U> static char test(decltype(&U::writeDesc));
++  template<class U> static long test(...);
++  static constexpr bool value = sizeof(test<T>(nullptr)) == 1;
++};
++template<class T> struct DirectHasAcquireStage {
++  template<class U> static char test(decltype(&U::acquireStage));
++  template<class U> static long test(...);
++  static constexpr bool value = sizeof(test<T>(nullptr)) == 1;
++};
++template<class T> struct DirectHasAcquireExtras {
++  template<class U> static char test(decltype(&U::acquireExtras));
++  template<class U> static long test(...);
++  static constexpr bool value = sizeof(test<T>(nullptr)) == 1;
++};
++
+ template<class Seed, class Store, class Buf, class Commit>
+-static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages, bool write,
+-                             uint64_t offset, uint64_t length, Buf &buf, bool *storeError, Commit &commit)
++static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages,
++                             uint8_t *const *extra, unsigned extraCount, bool write, uint64_t offset, uint64_t length, Buf &buf,
++                             bool *storeError, Commit &commit)
+ {
+   static const uint8_t zero[4096] = {};
+   *storeError = false;
+   if (!stagePages || !length || offset > seed.bytes || length > seed.bytes - offset) return 0;
+   if (!ov.active || (write && ov.readOnly)) return 0;
++  auto needStage = [&]() -> uint8_t * {
++    if (!stage) {
++      if constexpr (DirectHasAcquireStage<Store>::value) stage = store.acquireStage();
++    }
++    return stage;
++  };
++  uint8_t *lazyExtras[kDirectMaxExtra] = {};
++  bool lazyExtrasTried = false;
+   const uint64_t lastIndex = (offset + length - 1) / 4096;
+   uint64_t done = 0;
+   while (done < length) {
+     uint64_t at = offset + done, index = at / 4096, skip = at & 4095;
+     if (!write) {
+       if (ov.has(index)) {
++        if constexpr (DirectHasReadDesc<Store>::value) {
++          if (skip == 0 && length - done >= 4096) {
++            uint32_t run = 1;
++            const uint32_t maxRun = (uint32_t)((length - done) / 4096 < kDirectMaxDescPages ? (length - done) / 4096 : kDirectMaxDescPages);
++            while (run < maxRun && index + run <= lastIndex && ov.has(index + run)) ++run;
++            const int64_t got = store.readDesc(persist::pageBlock(ov.pages, index), run, done);
++            if (got < 0) { *storeError = true; break; }
++            if (got > 0) {
++              done += (uint64_t) got * 4096;
++              continue;
++            }
++          }
++        }
++        uint8_t *st = needStage();
++        if (!st) { *storeError = true; break; }
+         uint32_t n = 1;
+         while (n < stagePages && index + n <= lastIndex && ov.has(index + n)) ++n;
+-        if (!store.read(persist::pageBlock(ov.pages, index), n, stage)) { *storeError = true; break; }
++        if constexpr (DirectHasReadv<Store>::value) {
++          if (!extra && !lazyExtrasTried && n == stagePages && index + n <= lastIndex && ov.has(index + n)) {
++            lazyExtrasTried = true;
++            if constexpr (DirectHasAcquireExtras<Store>::value) {
++              extraCount = store.acquireExtras(lazyExtras, kDirectMaxExtra);
++              if (extraCount) extra = lazyExtras;
++            }
++          }
++          if (extra && extraCount && n == stagePages && index + n <= lastIndex && ov.has(index + n)) {
++            const unsigned most = 1 + (extraCount < kDirectMaxExtra ? extraCount : kDirectMaxExtra);
++            DirectRun runs[1 + kDirectMaxExtra];
++            unsigned count = 0;
++            uint64_t next = index + n;
++            runs[count++] = {persist::pageBlock(ov.pages, index), n, st};
++            while (count < most && next <= lastIndex && ov.has(next)) {
++              uint32_t m = 1;
++              while (m < stagePages && next + m <= lastIndex && ov.has(next + m)) ++m;
++              runs[count] = {persist::pageBlock(ov.pages, next), m, extra[count - 1]};
++              ++count;
++              next += m;
++            }
++            if (!store.readv(runs, count)) { *storeError = true; break; }
++            bool shortCopy = false;
++            for (unsigned k = 0; k < count && !shortCopy; ++k) {
++              const uint64_t from = k == 0 ? skip : 0;
++              uint64_t avail = (uint64_t) runs[k].count * 4096 - from;
++              if (avail > length - done) avail = length - done;
++              const uint64_t got = buf.copy(done, runs[k].dst + from, avail);
++              done += got;
++              shortCopy = got != avail;
++            }
++            if (shortCopy) break;
++            continue;
++          }
++        }
++        if (!store.read(persist::pageBlock(ov.pages, index), n, st)) { *storeError = true; break; }
+         uint64_t avail = (uint64_t) n * 4096 - skip;
+         if (avail > length - done) avail = length - done;
+-        uint64_t got = buf.copy(done, stage + skip, avail);
++        uint64_t got = buf.copy(done, st + skip, avail);
+         done += got;
+         if (got != avail) break;
+         continue;
+@@ -47,29 +140,53 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
+       if (got != n) break;
+       continue;
+     }
+-    if (skip == 0 && length - done >= 4096) {          // whole pages: one run, one durable commit
++    if (skip == 0 && length - done >= 4096) {          // whole pages: direct zero-copy or one stage run
++      if constexpr (DirectHasWriteDesc<Store>::value) {
++        uint32_t run = (uint32_t)((length - done) / 4096 < kDirectMaxDescPages ? (length - done) / 4096 : kDirectMaxDescPages);
++        if (run > ov.pages - index) run = (uint32_t)(ov.pages - index);
++        if (run) {
++          const int64_t got = store.writeDesc(persist::pageBlock(ov.pages, index), run, done);
++          if (got < 0) { *storeError = true; break; }
++          if (got > 0) {
++            if (!commit(index, (uint32_t)got)) { *storeError = true; break; }
++            done += (uint64_t)got * 4096;
++            continue;
++          }
++        }
++      }
++      uint8_t *st = needStage();
++      if (!st) { *storeError = true; break; }
+       uint32_t n = 0;
+       while (n < stagePages && (uint64_t) (n + 1) * 4096 <= length - done) ++n;
+-      if (buf.read(done, stage, (uint64_t) n * 4096) != (uint64_t) n * 4096) break;
+-      if (!ov.writePages(store, index, n, stage) || !commit(index, n)) { *storeError = true; break; }
++      if (buf.read(done, st, (uint64_t) n * 4096) != (uint64_t) n * 4096) break;
++      if (!ov.writePages(store, index, n, st) || !commit(index, n)) { *storeError = true; break; }
+       done += (uint64_t) n * 4096;
+       continue;
+     }
++    uint8_t *st = needStage();
++    if (!st) { *storeError = true; break; }
+     uint64_t n = 4096 - skip;                           // part of a page: read, merge, write back
+     if (n > length - done) n = length - done;
+     if (ov.has(index)) {
+-      if (!store.read(persist::pageBlock(ov.pages, index), 1, stage)) { *storeError = true; break; }
++      if (!store.read(persist::pageBlock(ov.pages, index), 1, st)) { *storeError = true; break; }
+     } else {
+       const uint8_t *page = seed.find(index);
+-      memcpy(stage, page ? page : zero, 4096);
++      memcpy(st, page ? page : zero, 4096);
+     }
+-    if (buf.read(done, stage + skip, n) != n) break;
+-    if (!ov.writePages(store, index, 1, stage) || !commit(index, 1)) { *storeError = true; break; }
++    if (buf.read(done, st + skip, n) != n) break;
++    if (!ov.writePages(store, index, 1, st) || !commit(index, 1)) { *storeError = true; break; }
+     done += n;
+   }
+   return done;
+ }
+ 
++template<class Seed, class Store, class Buf, class Commit>
++static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages, bool write,
++                             uint64_t offset, uint64_t length, Buf &buf, bool *storeError, Commit &commit)
++{
++  return directDiskIO(seed, ov, store, stage, stagePages, nullptr, 0, write, offset, length, buf, storeError, commit);
++}
++
+ template<class Store> struct DirectCommit {
+   persist::Overlay &ov; Store &store;
+   bool operator()(uint64_t index, uint32_t count) { return ov.commitRun(store, index, count); }
+@@ -81,3 +198,11 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
+   DirectCommit<Store> commit = {ov, store};
+   return directDiskIO(seed, ov, store, stage, stagePages, write, offset, length, buf, storeError, commit);
+ }
++template<class Seed, class Store, class Buf>
++static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages,
++                             uint8_t *const *extra, unsigned extraCount, bool write, uint64_t offset, uint64_t length, Buf &buf,
++                             bool *storeError)
++{
++  DirectCommit<Store> commit = {ov, store};
++  return directDiskIO(seed, ov, store, stage, stagePages, extra, extraCount, write, offset, length, buf, storeError, commit);
++}
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+index 070c60b..d7e3435 100644
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -2,6 +2,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/storage/IOBlockStorageDevice.h>
+ #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
++#include <IOKit/IOKitKeys.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSDictionary.h>
+@@ -41,9 +42,12 @@ uint8_t native_ram_block_seed_sha256[32];
+ unsigned native_ufs_store_mode(void) __attribute__((weak_import));
+ int native_ufs_store_open(uint64_t, uint64_t *, const char **) __attribute__((weak_import));
+ int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak_import));
++int native_ufs_store_readv(const void *, uint32_t) __attribute__((weak_import));
++int64_t native_ufs_store_read_desc(uint64_t, uint32_t, void *, uint64_t) __attribute__((weak_import));
+ int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
+ // Write without forced unit access (the device's write cache may hold it until native_ufs_store_sync). Present: write back.
+ int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) __attribute__((weak_import));
++int64_t native_ufs_store_write_desc(uint64_t, uint32_t, void *, uint64_t, int) __attribute__((weak_import));
+ int native_ufs_store_sync(void) __attribute__((weak_import));
+ unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
+ // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh (Install and boot), 4 refused/failed, 5 degraded after an I/O
+@@ -57,7 +61,8 @@ volatile uint32_t native_data_persist_state = 0, native_data_persist_header = 9,
+ volatile uint64_t native_data_io_reads = 0, native_data_io_read_bytes = 0, native_data_io_read_ticks = 0,
+                   native_data_io_writes = 0, native_data_io_write_bytes = 0, native_data_io_write_ticks = 0,
+                   native_data_io_gate_ticks = 0, native_data_io_max_ticks = 0,
+-                  native_data_flushes = 0, native_data_flush_ticks = 0, native_data_flush_blocks = 0, native_data_timer_flushes = 0;
++                  native_data_flushes = 0, native_data_flush_ticks = 0, native_data_flush_blocks = 0, native_data_timer_flushes = 0,
++                  native_data_fua_requests = 0;
+ volatile uint32_t native_data_write_back = 0;
+ volatile uint64_t native_data_persist_pages = 0, native_data_persist_loaded = 0, native_data_persist_writes = 0,
+                   native_data_persist_syncs = 0, native_data_persist_errors = 0, native_data_persist_first_lba = 0,
+@@ -85,7 +90,8 @@ class NativeRamBlock : public IOBlockStorageDevice {
+   //    flush lock shared; a flush holds it exclusive, so every bit it writes names a page the sync before it made durable;
+   //  - bitLock serializes Overlay::commitRun (bits, their bitmap blocks in write through, the dirty marks) and the flush timer state.
+   // Lock order: page range, flush lock, bitLock; flushMutex before the flush lock. Reads take none of them.
+-  static constexpr uint32_t kStagePool = 8, kRanges = 16;
++  static constexpr uint32_t kStagePool = 8, kReadExtra = 7, kRanges = 32;
++  static constexpr uint64_t kMaxTransferBytes = 4ULL << 20;
+   uint8_t *stagePool[kStagePool] = {};
+   uint32_t stageFree = 0, stageCount = 0;
+   IOLock *poolLock = nullptr, *rangeLock = nullptr, *bitLock = nullptr, *flushMutex = nullptr;
+@@ -106,7 +112,58 @@ class NativeRamBlock : public IOBlockStorageDevice {
+   static constexpr uint32_t kFlushSeconds = 5;
+   struct StoreOps {
+     bool cached = false;
++    NativeRamBlock *owner = nullptr;
++    IOMemoryDescriptor *desc = nullptr;
++    uint8_t *ownedStage = nullptr;
++    uint8_t *ownedExtras[kReadExtra] = {};
++    unsigned ownedExtraCount = 0;
++    uint64_t *waitedTicks = nullptr;
+     bool read(uint64_t b, uint32_t n, void *d) { __atomic_fetch_add(&native_data_persist_loaded, n, __ATOMIC_RELAXED); return native_ufs_store_read(b, n, d); }
++    bool readv(const DirectRun *runs, unsigned count) {
++      if (!runs || !count) return false;
++      uint64_t total = 0;
++      for (unsigned k = 0; k < count; ++k) total += runs[k].count;
++      __atomic_fetch_add(&native_data_persist_loaded, total, __ATOMIC_RELAXED);
++      if (&native_ufs_store_readv) return native_ufs_store_readv(runs, count) != 0;
++      for (unsigned k = 0; k < count; ++k) if (!native_ufs_store_read(runs[k].block, runs[k].count, runs[k].dst)) return false;
++      return true;
++    }
++    int64_t readDesc(uint64_t b, uint32_t n, uint64_t off) {
++      if (!desc || !&native_ufs_store_read_desc) return 0;
++      const int64_t got = native_ufs_store_read_desc(b, n, desc, off);
++      if (got > 0) __atomic_fetch_add(&native_data_persist_loaded, static_cast<uint64_t>(got), __ATOMIC_RELAXED);
++      return got;
++    }
++    int64_t writeDesc(uint64_t b, uint32_t n, uint64_t off) {
++      if (!desc || !&native_ufs_store_write_desc) return 0;
++      return native_ufs_store_write_desc(b, n, desc, off, cached ? 0 : 1);
++    }
++    uint8_t *acquireStage() {
++      if (!ownedStage && owner) {
++        const uint64_t t0 = mach_absolute_time();
++        ownedStage = owner->takeStage();
++        if (waitedTicks) *waitedTicks += mach_absolute_time() - t0;
++      }
++      return ownedStage;
++    }
++    unsigned acquireExtras(uint8_t **out, unsigned max) {
++      if (!owner || !max) return 0;
++      if (max > kReadExtra) max = kReadExtra;
++      while (ownedExtraCount < max) {
++        uint8_t *more = owner->tryTakeStage();
++        if (!more) break;
++        ownedExtras[ownedExtraCount] = more;
++        out[ownedExtraCount] = more;
++        ++ownedExtraCount;
++      }
++      return ownedExtraCount;
++    }
++    void releaseStages() {
++      if (!owner) return;
++      for (unsigned k = 0; k < ownedExtraCount; ++k) owner->giveStage(ownedExtras[k]);
++      ownedExtraCount = 0;
++      if (ownedStage) { owner->giveStage(ownedStage); ownedStage = nullptr; }
++    }
+     bool write(uint64_t b, uint32_t n, const void *s) { return cached ? native_ufs_store_write_cached(b, n, s) : native_ufs_store_write(b, n, s); }
+     bool sync() { return native_ufs_store_sync(); }
+   };
+@@ -165,6 +222,17 @@ class NativeRamBlock : public IOBlockStorageDevice {
+     IOLockUnlock(poolLock);
+     return stagePool[k];
+   }
++  uint8_t *tryTakeStage() {
++    IOLockLock(poolLock);
++    uint8_t *buffer = nullptr;
++    if (stageFree) {
++      const unsigned k = static_cast<unsigned>(__builtin_ctz(stageFree));
++      stageFree &= ~(1u << k);
++      buffer = stagePool[k];
++    }
++    IOLockUnlock(poolLock);
++    return buffer;
++  }
+   void giveStage(uint8_t *buffer) {
+     IOLockLock(poolLock);
+     for (unsigned k = 0; k < stageCount; ++k) if (stagePool[k] == buffer) stageFree |= 1u << k;
+@@ -428,6 +496,16 @@ bool NativeRamBlock::start(IOService *provider)
+   }
+   OSSafeReleaseNULL(medium);
+   OSSafeReleaseNULL(characteristics);
++  // Transfer limits for IOBlockStorageDriver, which otherwise splits every request into 256 blocks (128 KiB): each piece pays the
++  // storage stack, the gate and a store command of its own. 4 MiB requests let ShengUfs pipeline and DMA straight to/from caller RAM.
++  static const struct { const char *key; uint64_t value; } kLimits[] = {
++    {kIOMaximumBlockCountReadKey, kMaxTransferBytes / 512}, {kIOMaximumBlockCountWriteKey, kMaxTransferBytes / 512},
++    {kIOMaximumByteCountReadKey, kMaxTransferBytes}, {kIOMaximumByteCountWriteKey, kMaxTransferBytes},
++    {kIOMaximumSegmentCountReadKey, kMaxTransferBytes / 4096}, {kIOMaximumSegmentCountWriteKey, kMaxTransferBytes / 4096},
++  };
++  for (const auto &limit : kLimits) {
++    if (OSNumber *number = OSNumber::withNumber(limit.value, 64)) { setProperty(limit.key, number); number->release(); }
++  }
+   online = true;
+   native_ram_block_ready = 1;
+   registerService();
+@@ -435,7 +513,7 @@ bool NativeRamBlock::start(IOService *provider)
+ }
+ 
+ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
+-    IOStorageAttributes *, IOStorageCompletion *completion)
++    IOStorageAttributes *attributes, IOStorageCompletion *completion)
+ {
+   if (!buffer || !completion || !completion->action || !count || block >= capacity ||
+       count > capacity - block || buffer->getLength() < count * 512 ||
+@@ -450,9 +528,16 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
+     ++inflight;
+     IOLockUnlock(gate);
+     uint64_t done = 0, waited = gated - entered;
+-    const IOReturn result = directReadWrite(buffer, block * 512, bytes, &done, &waited);
+-    const uint64_t spent = mach_absolute_time() - entered;
+     const bool out = buffer->getDirection() == kIODirectionOut;
++    IOReturn result = directReadWrite(buffer, block * 512, bytes, &done, &waited);
++    if (writeBack && out && attributes && (attributes->options & kIOStorageOptionForceUnitAccess)) {
++      __atomic_fetch_add(&native_data_fua_requests, 1, __ATOMIC_RELAXED);
++      if (result == kIOReturnSuccess && !flushStore(false)) {
++        result = kIOReturnIOError;
++        done = 0;
++      }
++    }
++    const uint64_t spent = mach_absolute_time() - entered;
+     __atomic_fetch_add(out ? &native_data_io_writes : &native_data_io_reads, 1, __ATOMIC_RELAXED);
+     __atomic_fetch_add(out ? &native_data_io_write_bytes : &native_data_io_read_bytes, bytes, __ATOMIC_RELAXED);
+     __atomic_fetch_add(out ? &native_data_io_write_ticks : &native_data_io_read_ticks, spent, __ATOMIC_RELAXED);
+@@ -562,14 +647,18 @@ IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t of
+   *actual = 0;
+   if (write && __atomic_load_n(&directFailed, __ATOMIC_ACQUIRE)) return kIOReturnIOError;
+   const uint64_t t0 = mach_absolute_time();
+-  uint8_t *buf = takeStage();
+   if (write) { takeRange(first, last); IORWLockRead(flushRw); }
+   *waited += mach_absolute_time() - t0;
+-  StoreOps store; store.cached = writeBack;
++  StoreOps store;
++  store.cached = writeBack;
++  store.owner = this;
++  store.desc = buffer;
++  store.waitedTicks = waited;
+   BitCommit commit = {this, store};
+   bool storeError = false;
+-  *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit)
+-                  : directDiskIO(sparse, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit);
++  *actual = isBig ? directDiskIO(big, overlay, store, nullptr, kStagePages, nullptr, 0, write, offset, bytes, bops, &storeError, commit)
++                  : directDiskIO(sparse, overlay, store, nullptr, kStagePages, nullptr, 0, write, offset, bytes, bops, &storeError, commit);
++  store.releaseStages();
+   if (storeError) {
+     if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
+     native_data_persist_state = 5;
+@@ -583,7 +672,6 @@ IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t of
+     if (writeBack) { IOLockLock(bitLock); unflushed = true; armFlush(); IOLockUnlock(bitLock); }
+   }
+   if (write) { IORWLockUnlock(flushRw); giveRange(first, last); }
+-  giveStage(buf);
+   return *actual == bytes ? kIOReturnSuccess : kIOReturnIOError;
+ }
+ 
+diff --git a/Test/direct.cpp b/Test/direct.cpp
+index b09009c..5cf1e29 100644
+--- a/Test/direct.cpp
++++ b/Test/direct.cpp
+@@ -73,7 +73,90 @@ int main() {
+     m.failReadAt = ~0u; ov.readOnly = true; storeError = false;
+     assert(directDiskIO(seed, ov, m, stage.data(), 8, true, 0, 4096, b, &storeError) == 0); ov.readOnly = false; }
+   assert(m.writes > 0 && m.reads > 0);
+-  puts("PASS: direct Data disk against a flat oracle: runs, partial pages, seed immutability, reopen, store failures, short copies");
++    puts("PASS: direct Data disk against a flat oracle: runs, partial pages, seed immutability, reopen, store failures, short copies");
++  // Zero-copy descriptor direct path (readDesc/writeDesc) + lazy stage acquisition + fallback to readv/stage.
++  {
++    struct DMedium : Medium {
++      std::vector<uint8_t> *ioBuf = nullptr;
++      uint8_t *lazyStage = nullptr;
++      uint8_t *lazyExtra[3] = {};
++      unsigned stageTakes = 0, extraTakes = 0, readDescCalls = 0, writeDescCalls = 0, readvCalls = 0;
++      bool declineDesc = false, failDesc = false;
++      explicit DMedium(uint64_t n) : Medium(n) {}
++      uint8_t *acquireStage() { ++stageTakes; return lazyStage; }
++      unsigned acquireExtras(uint8_t **out, unsigned max) {
++        ++extraTakes;
++        unsigned n = max < 3 ? max : 3;
++        for (unsigned i = 0; i < n; ++i) out[i] = lazyExtra[i];
++        return n;
++      }
++      bool readv(const DirectRun *runs, unsigned count) {
++        ++readvCalls;
++        for (unsigned k = 0; k < count; ++k) if (!read(runs[k].block, runs[k].count, runs[k].dst)) return false;
++        return true;
++      }
++      int64_t readDesc(uint64_t b, uint32_t n, uint64_t off) {
++        ++readDescCalls;
++        if (failDesc) return -1;
++        if (declineDesc) return 0;
++        memcpy(&(*ioBuf)[off], &blocks[b * kBlock], (size_t)n * kBlock);
++        return n;
++      }
++      int64_t writeDesc(uint64_t b, uint32_t n, uint64_t off) {
++        ++writeDescCalls;
++        if (failDesc) return -1;
++        if (declineDesc) return 0;
++        memcpy(&blocks[b * kBlock], &(*ioBuf)[off], (size_t)n * kBlock);
++        return n;
++      }
++    };
++    DMedium dm(windowBlocks(pages));
++    std::vector<uint8_t> dbits(bitmapBlocks(pages) * kBlock), dstage(8 * kBlock), dextra(3 * 8 * kBlock);
++    dm.lazyStage = dstage.data();
++    for (int i = 0; i < 3; ++i) dm.lazyExtra[i] = dextra.data() + i * 8 * kBlock;
++    Overlay dov; assert(dov.open(dm, pages, digest, false, dbits.data(), true) == Open::Fresh);
++    std::vector<uint8_t> dor(seedCopy);
++    // 1. Page-aligned writes & reads: zero stage buffers touched, 100% direct!
++    dm.ioBuf = &io;
++    for (uint64_t k = 0; k < 64 * 4096; ++k) io[k] = (uint8_t)(k * 13 + 5);
++    Buffer b{io}; bool e = false;
++    assert(directDiskIO(seed, dov, dm, nullptr, 8, nullptr, 0, true, 16 * 4096, 64 * 4096, b, &e) == 64 * 4096 && !e);
++    memcpy(&dor[16 * 4096], io.data(), 64 * 4096);
++    memset(io.data(), 0xCC, 64 * 4096);
++    assert(directDiskIO(seed, dov, dm, nullptr, 8, nullptr, 0, false, 16 * 4096, 64 * 4096, b, &e) == 64 * 4096 && !e);
++    assert(!memcmp(io.data(), &dor[16 * 4096], 64 * 4096));
++    assert(dm.writeDescCalls == 1 && dm.readDescCalls == 1 && dm.stageTakes == 0 && dm.extraTakes == 0);
++    // 2. When desc declines (e.g. non-coherent), lazily acquires stage + extras and falls back to readv cleanly.
++    dm.declineDesc = true;
++    memset(io.data(), 0xDD, 64 * 4096);
++    assert(directDiskIO(seed, dov, dm, nullptr, 8, nullptr, 0, false, 16 * 4096, 64 * 4096, b, &e) == 64 * 4096 && !e);
++    assert(!memcmp(io.data(), &dor[16 * 4096], 64 * 4096));
++    assert(dm.stageTakes == 1 && dm.extraTakes == 1 && dm.readvCalls > 0);
++    // 3. Store error from readDesc / writeDesc propagates cleanly.
++    dm.declineDesc = false; dm.failDesc = true; e = false;
++    assert(directDiskIO(seed, dov, dm, nullptr, 8, nullptr, 0, false, 16 * 4096, 4096, b, &e) == 0 && e);
++    e = false;
++    assert(directDiskIO(seed, dov, dm, nullptr, 8, nullptr, 0, true, 16 * 4096, 4096, b, &e) == 0 && e);
++    // 4. Random mixed aligned/unaligned reads & writes with desc + lazy stage.
++    dm.failDesc = false;
++    for (int op = 0; op < 1500; ++op) {
++      uint64_t length = 1 + (uint64_t)rand() % (op % 4 == 0 ? 150000 : 12000);
++      uint64_t offset = (uint64_t)rand() % (seed.bytes - length);
++      if (op % 3 == 0) offset &= ~4095ULL;
++      if (op % 5 == 0) { length = (length + 4095) & ~4095ULL; offset &= ~4095ULL; if (length > seed.bytes - offset) length = (seed.bytes - offset) & ~4095ULL; if (!length) length = 4096; }
++      e = false;
++      if (rand() & 1) {
++        for (uint64_t k = 0; k < length; ++k) io[k] = (uint8_t)rand();
++        assert(directDiskIO(seed, dov, dm, nullptr, 8, nullptr, 0, true, offset, length, b, &e) == length && !e);
++        memcpy(&dor[offset], io.data(), length);
++      } else {
++        memset(io.data(), 0xEE, length);
++        assert(directDiskIO(seed, dov, dm, nullptr, 8, nullptr, 0, false, offset, length, b, &e) == length && !e);
++        assert(!memcmp(io.data(), &dor[offset], length));
++      }
++    }
++    puts("PASS: zero-copy desc reads/writes + lazy stage + readv fallback + mixed random oracle");
++  }
+   for (auto p : seedPages) free(p);
+   return 0;
+ }
