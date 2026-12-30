@@ -73,7 +73,7 @@ enum {
     PAD7_TEMP_HOT_EXIT   = 820,
     PAD7_HZ_DWELL_MS     = 5000, // minimum ms between 120 <-> 144 switches
     PAD7_LOW_BATT_PCT    = 20,
-    PAD7_SCHED_PLACE     = 59,   // kern.unixnu_sched_place: the core placement measured best (overview 76 fps against 65 with 3)
+    PAD7_SCHED_PLACE     = 123,  // kern.unixnu_sched_place: 59 | 64 (UKE_PLACE_PIPE keeps compositor on 3 A720s, X4 free for apps: 64 vs 44 fps sidebar scroll)
 };
 
 static inline void pad7_perf_init(Pad7PerfState *st) {

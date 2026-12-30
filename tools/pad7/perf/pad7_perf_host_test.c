@@ -50,7 +50,7 @@ int main(void) {
         .idle_sec = 0, .now_ms = 1000, .mode = PAD7_MODE_AUTO,
     };
     Pad7PerfTarget t = pad7_perf_step(&st, &in);
-    CHECK(t.panel_hz == 144 && t.thermal == PAD7_THERMAL_NORMAL && t.frame_pct == 85 && t.sched_place == 59);
+    CHECK(t.panel_hz == 144 && t.thermal == PAD7_THERMAL_NORMAL && t.frame_pct == 85 && t.sched_place == 123);
 
     // The first touch after a pause must find 144 Hz
     in.idle_sec = 600; in.now_ms = 6500;

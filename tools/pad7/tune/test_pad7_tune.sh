@@ -12,7 +12,7 @@ for p in cool balanced max; do
   out=$(sh "$S" --dry-run profile "$p")
   printf '%s\n' "$out" | grep -q "kern.unixnu_cpu_touch_ms="
   printf '%s\n' "$out" | grep -q "kern.unixnu_panel_hz="
-  printf '%s\n' "$out" | grep -q "kern.unixnu_sched_place=59"
+  printf '%s\n' "$out" | grep -q "kern.unixnu_sched_place=123"
   checks=$((checks + 3))
 done
 

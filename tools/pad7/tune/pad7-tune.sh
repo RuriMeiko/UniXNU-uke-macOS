@@ -109,15 +109,15 @@ cmd_profile() {
   case "$mode" in
     cool)
       # Cool & battery-friendly: 120 Hz, SM7675 X4 parked, GPU/CPU eco, 70% A720/X4 cap
-      hz=120; touch_ms=120; frame_ms=40; frame_pct=45; hold_ms=40; cap_pct=70; cpu_eco=1; gpu_eco=1; place=59
+      hz=120; touch_ms=120; frame_ms=40; frame_pct=45; hold_ms=40; cap_pct=70; cpu_eco=1; gpu_eco=1; place=123
       ;;
     balanced)
       # Daily driver default: 120 Hz, snappy touch boost, 85% ceiling
-      hz=120; touch_ms=260; frame_ms=90; frame_pct=65; hold_ms=90; cap_pct=85; cpu_eco=0; gpu_eco=0; place=59
+      hz=120; touch_ms=260; frame_ms=90; frame_pct=65; hold_ms=90; cap_pct=85; cpu_eco=0; gpu_eco=0; place=123
       ;;
     max)
       # Maximum smoothness: 144 Hz, full touch/frame boost, full clocks
-      hz=144; touch_ms=900; frame_ms=250; frame_pct=95; hold_ms=400; cap_pct=100; cpu_eco=0; gpu_eco=0; place=59
+      hz=144; touch_ms=900; frame_ms=250; frame_pct=95; hold_ms=400; cap_pct=100; cpu_eco=0; gpu_eco=0; place=123
       ;;
     *)
       echo "Usage: pad7-tune.sh profile <cool|balanced|max>" >&2
