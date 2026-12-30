@@ -30,7 +30,19 @@ printf '%s\n' "$out_apply" | grep -q "launchctl disable system/com.apple.netbios
 printf '%s\n' "$out_revert" | grep -q "launchctl enable system/com.apple.netbiosd"
 printf '%s\n' "$out_apply" | grep -q "com.apple.photoanalysisd"
 printf '%s\n' "$out_revert" | grep -q "com.apple.photoanalysisd"
-checks=$((checks + 6))
+printf '%s\n' "$out_apply" | grep -q "com.apple.intelligenceflowd"
+printf '%s\n' "$out_revert" | grep -q "com.apple.intelligenceflowd"
+checks=$((checks + 8))
+
+# Verify silicon-daemons install/uninstall and shader-sync syntax
+sh -n "$DIR/pad7-shader-sync.sh"
+out_sd_in=$(sh "$S" --dry-run silicon-daemons install)
+out_sd_un=$(sh "$S" --dry-run silicon-daemons uninstall)
+printf '%s\n' "$out_sd_in" | grep -q "kern.unixnu_ufs_spin=35"
+printf '%s\n' "$out_sd_in" | grep -q "org.unixnu.pad7-silicon-tune.plist"
+printf '%s\n' "$out_sd_in" | grep -q "org.unixnu.shader-cache-sync.plist"
+printf '%s\n' "$out_sd_un" | grep -q "kern.unixnu_ufs_spin=0"
+checks=$((checks + 5))
 
 # Verify wallpaper static/dynamic
 sh "$S" --dry-run wallpaper static | grep -q "pad7-wallpaper static$"

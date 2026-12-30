@@ -1,11 +1,15 @@
 #!/bin/sh
-# Collects the Wi-Fi driver's log lines while they are still in the kernel's buffer, and shows them on the screen once when the
-# tablet still has no address some minutes after the desktop came up. Reads only.
+# Collects Wi-Fi driver log lines ONLY when en0 has no IPv4 address (idle-sleeping when connected so it never wakes CPUs or forks dmesg/grep/awk every 10s).
 L=/var/log/unixnu-debug; W=$L/wifi-all.txt; R=/Users/Shared/uke-wifi.txt; : > $W; n=0; shown=0
 while :; do
+  if ifconfig en0 2>/dev/null | grep -q 'inet '; then
+    n=0
+    sleep 60
+    continue
+  fi
   dmesg | tr '\r' '\n' | grep -oE '(UKE WIFI|wifi-net: |wifi-awdl: ).*' | grep -vE 'uke dp|rxdma|WIFI (WHERE|WPSS|DIAG|TEXT|STATS)|CTL: (send|receive|rcvd|HDR)|op 8 |scan result|type (1|9|11|15|19|21|207) get|link quality' | cut -c1-240 > $W.new
   cat $W $W.new | awk '!s[$0]++' | tail -4000 > $W.all && mv $W.all $W; rm -f $W.new
-  if ifconfig en0 | grep -q 'inet '; then n=0; else n=$((n+1)); fi
+  n=$((n+1))
   if [ $n -ge 24 ] && [ $shown = 0 ]; then
     shown=1; U=$(stat -f %u /dev/console)
     { echo "WI-FI CHUA VAO DUOC  $(date '+%H:%M:%S')  $(uptime)"; echo "-- driver"; grep -vE 'link quality|request [0-9]+: type' $W | tail -34 | cut -c1-170

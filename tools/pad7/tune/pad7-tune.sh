@@ -7,11 +7,13 @@
 #   pad7-tune.sh [--dry-run] profile <cool|balanced|max>
 #   pad7-tune.sh [--dry-run] cct <0|3000..8000>
 #   pad7-tune.sh [--dry-run] lean-8gb <apply|revert|status>
+#   pad7-tune.sh [--dry-run] silicon-daemons <install|uninstall|status>
 #   pad7-tune.sh [--dry-run] wallpaper <static [image-path]|dynamic>
 #   pad7-tune.sh [--dry-run] fastboot [--reboot]
 set -eu
 # Runs as root without a password (/etc/sudoers.d/pad7-control): the caller must not choose which commands it finds.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 DRY_RUN=0
 while [ $# -gt 0 ]; do
@@ -25,9 +27,24 @@ STATE_DIR=/var/db/pad7-tune
 LEAN_DAEMONS="
 com.apple.netbiosd
 com.apple.spindump
+com.apple.tailspind
 com.apple.ReportCrash.Root
 com.apple.SubmitDiagInfo
 com.apple.analyticsd
+com.apple.osanalyticshelper
+com.apple.osanalytics.osanalyticshelper
+com.apple.audioanalyticsd
+com.apple.wifianalyticsd
+com.apple.diagnosticd
+com.apple.DiagnosticReportCleanUp
+com.apple.symptomsd
+com.apple.symptomsd-diag
+com.apple.triald.system
+com.apple.coreduetd
+com.apple.metadata.mds
+com.apple.metadata.mds.index
+com.apple.metadata.mds.scan
+com.apple.metadata.mds.spindump
 "
 LEAN_USER_AGENTS="
 com.apple.photoanalysisd
@@ -35,6 +52,27 @@ com.apple.mediaanalysisd
 com.apple.duetexpertd
 com.apple.suggestd
 com.apple.siriknowledged
+com.apple.siriactionsd
+com.apple.siriinferenced
+com.apple.sirittsd
+com.apple.Siri.agent
+com.apple.assistantd
+com.apple.assistant_service
+com.apple.intelligenceflowd
+com.apple.intelligencecontextd
+com.apple.intelligencetasksd
+com.apple.spotlightknowledged
+com.apple.spotlightknowledged.updater
+com.apple.corespotlightd
+com.apple.biomesyncd
+com.apple.triald
+com.apple.knowledge-agent
+com.apple.parsecd
+com.apple.parsec-fbf
+com.apple.inputanalyticsd
+com.apple.helpd
+com.apple.ReportCrash
+com.apple.tipsd
 "
 
 run() {
@@ -86,6 +124,7 @@ cmd_status() {
     kern.unixnu_dpu9_cct \
     kern.unixnu_dpu9_truetone \
     kern.unixnu_screen_off \
+    kern.unixnu_ufs_spin \
     hw.unixnu_dpu_ubwc_scanout
   do
     v=$(sysctl -n "$k" 2>/dev/null || echo "n/a")
@@ -275,6 +314,58 @@ cmd_wallpaper() {
   esac
 }
 
+cmd_silicon_daemons() {
+  act="${1:-status}"
+  L_SIL=org.unixnu.pad7-silicon-tune
+  L_SHD=org.unixnu.shader-cache-sync
+  P_SIL="/Library/LaunchDaemons/$L_SIL.plist"
+  P_SHD="/Library/LaunchDaemons/$L_SHD.plist"
+  BIN_SHD="/usr/local/libexec/pad7-shader-sync.sh"
+  case "$act" in
+    install)
+      require_root
+      set_sysctl kern.unixnu_ufs_spin 35
+      run mkdir -p /usr/local/libexec /Library/LaunchDaemons
+      run cp "$SCRIPT_DIR/pad7-shader-sync.sh" "$BIN_SHD"
+      run chown root:wheel "$BIN_SHD"
+      run chmod 755 "$BIN_SHD"
+      run cp "$SCRIPT_DIR/$L_SIL.plist" "$P_SIL"
+      run cp "$SCRIPT_DIR/$L_SHD.plist" "$P_SHD"
+      run chown root:wheel "$P_SIL" "$P_SHD"
+      run chmod 644 "$P_SIL" "$P_SHD"
+      run launchctl bootout "system/$L_SIL" || true
+      run launchctl bootout "system/$L_SHD" || true
+      run launchctl bootstrap system "$P_SIL" || true
+      run launchctl bootstrap system "$P_SHD" || true
+      ;;
+    uninstall)
+      require_root
+      run launchctl bootout "system/$L_SIL" || true
+      run launchctl bootout "system/$L_SHD" || true
+      run rm -f "$P_SIL" "$P_SHD" "$BIN_SHD"
+      set_sysctl kern.unixnu_ufs_spin 0
+      ;;
+    status)
+      if [ "$DRY_RUN" = "1" ]; then
+        printf '[dry-run] silicon-daemons status (%s, %s)\n' "$L_SIL" "$L_SHD"
+        return 0
+      fi
+      printf 'kern.unixnu_ufs_spin = %s\n' "$(sysctl -n kern.unixnu_ufs_spin 2>/dev/null || echo n/a)"
+      for lbl in "$L_SIL" "$L_SHD"; do
+        if launchctl print "system/$lbl" >/dev/null 2>&1; then
+          printf '%s: loaded\n' "$lbl"
+        else
+          printf '%s: not loaded\n' "$lbl"
+        fi
+      done
+      ;;
+    *)
+      echo "Usage: pad7-tune.sh silicon-daemons <install|uninstall|status>" >&2
+      exit 2
+      ;;
+  esac
+}
+
 cmd_fastboot() {
   do_reboot=0
   if [ "${1:-}" = "--reboot" ]; then do_reboot=1; fi
@@ -294,15 +385,16 @@ case "$cmd" in
   mode)      cmd_mode "$@" ;;
   profile)   cmd_profile "$@" ;;
   cct)       cmd_cct "$@" ;;
-  lean-8gb)  cmd_lean_8gb "$@" ;;
-  wallpaper) cmd_wallpaper "$@" ;;
-  fastboot)  cmd_fastboot "$@" ;;
+  lean-8gb)        cmd_lean_8gb "$@" ;;
+  silicon-daemons) cmd_silicon_daemons "$@" ;;
+  wallpaper)       cmd_wallpaper "$@" ;;
+  fastboot)        cmd_fastboot "$@" ;;
   -h|--help|help)
-    sed -n '3,12p' "$0"
+    sed -n '3,13p' "$0"
     ;;
   *)
     echo "Unknown command: $cmd" >&2
-    sed -n '3,12p' "$0" >&2
+    sed -n '3,13p' "$0" >&2
     exit 2
     ;;
 esac
