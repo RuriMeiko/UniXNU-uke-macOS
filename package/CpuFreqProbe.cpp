@@ -50,8 +50,9 @@ void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) __at
  * [0..2]=voteMHz[0..2] [3]=l3MHz [4]=l3MaxMHz [5]=memTier [6]=recMask [7]=recChanges [8..10]=stateMHz[0..2] */
 volatile uint32_t native_cpufreq_sched_ext[12] = {};
 // Adjustable while running (kern.unixnu_cpu_*): [0] ms at full clock after a touch, [1] ms a frame counts as drawing,
-// [2] clock floor while drawing (% of max), [3] ms an A720/X4 clock is held after the load drops.
-volatile int32_t native_cpufreq_tune[4] = {1200, 400, 85, 750};
+// [2] clock floor while drawing (% of max), [3] ms an A720/X4 clock is held after the load drops,
+// [4] frequency cap (% of non-turbo max for A720/X4, 40..100), [5] eco mode (0=snappy, 1=SM7675 Low Power Mode).
+volatile int32_t native_cpufreq_tune[6] = {550, 180, 85, 250, 100, 0};
 __attribute__((weak)) bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
     (void)out;
     return false;
@@ -746,6 +747,9 @@ void governorThread(void *, wait_result_t) {
         }
         const bool framing = t < frameEnd;
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
+        const unsigned capPctRaw = tune(4, 100);
+        const unsigned capPct = capPctRaw < 40u ? 40u : capPctRaw;
+        const bool eco = tune(5, 1) != 0;
         const bool boost = t < boostEnd;
         uint64_t busy[3] = {};   // per mille of the busiest CPU
         uint32_t cpuBusy[kCpus] = {};
@@ -807,8 +811,9 @@ void governorThread(void *, wait_result_t) {
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             unsigned want = nonTurboMax;
-            if (busy[d] < 750) {
-                const uint64_t need = (uint64_t)curKHz * busy[d] * 150 / 100000;
+            const uint64_t highBusy = eco ? 780 : 550;
+            if (busy[d] < highBusy) {
+                const uint64_t need = (uint64_t)curKHz * busy[d] * (eco ? 130 : 150) / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
@@ -831,36 +836,43 @@ void governorThread(void *, wait_result_t) {
             if (d > 0) {
                 quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;
                 if (boost) want = nonTurboMax;
-                else if (d == 2 && busy[1] >= 500) {
+                else if (!eco && d == 2 && busy[1] >= 500) {
                     // Keep X4 warm (>=75% max) when M-cluster (A720) is actively loaded for instant burst handoff.
                     while (want + 1 < l.count && (uint64_t)l.khz[want] * 4 < (uint64_t)l.khz[nonTurboMax] * 3) ++want;
-                } else if (quietNs[d] < 192000000ull && (!gBrightSave || framing || busy[d] >= 150))
+                } else if (!eco && quietNs[d] < 192000000ull && (!gBrightSave || framing || busy[d] >= 150))
                     while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;
-            } else if (gEFloorKHz && !(gBrightSave && brightQuiet) && l.khz[nonTurboMax] >= 1500000) {
-                // Keep E cluster above floor when active; release on bright-screen quiet idle (Wave B1).
-                while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
+            } else {
+                if (!eco && boost) {
+                    // Lift A520 E-cores during touch/app-launch bursts so XPC/launchd helpers do not stall UI launch.
+                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 4 < (uint64_t)l.khz[nonTurboMax] * 3) ++want;
+                } else if (!eco && gEFloorKHz && !(gBrightSave && brightQuiet) && l.khz[nonTurboMax] >= 1500000) {
+                    // Keep E cluster above floor when active; release on bright-screen quiet idle (Wave B1).
+                    while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
+                }
             }
-            const bool boostAllowed = gBoostEnabled && l.hasBoost && boostAdmitted(d, gSnapshot.sampleNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0);
-            if (boostAllowed && busy[d] >= 900)
+            const bool boostAllowed = !eco && capPct >= 100u && gBoostEnabled && l.hasBoost &&
+                boostAdmitted(d, gSnapshot.sampleNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0);
+            if (boostAllowed && (busy[d] >= 750 || (boost && busy[d] >= 500)))
                 want = l.count;
+            uint32_t effCapPct = (d > 0) ? capPct : (eco ? (capPct + 15u < 100u ? capPct + 15u : 100u) : 100u);
             {
                 ShengThermalBoostSnapshot tsnap = {};
                 if (sheng_thermal_boost_snapshot(&tsnap) && tsnap.sample_count && tsnap.sample_ns &&
                     gSnapshot.sampleNs >= tsnap.sample_ns && (gSnapshot.sampleNs - tsnap.sample_ns) <= 2000000000ull) {
-                    const uint32_t pct = thermalCapPercent(tsnap.cpu_mc[d], tsnap.over_any != 0);
-                    if (pct < 100u) {
-                        const uint64_t capKHz = (uint64_t)l.khz[nonTurboMax] * pct / 100ull;
-                        if (want > nonTurboMax) want = nonTurboMax;
-                        while (want > 0 && l.khz[want] > capKHz) --want;
-                    }
+                    const uint32_t tpct = thermalCapPercent(tsnap.cpu_mc[d], tsnap.over_any != 0);
+                    if (tpct < effCapPct) effCapPct = tpct;
                 }
+            }
+            if (effCapPct < 100u) {
+                const uint64_t capKHz = (uint64_t)l.khz[nonTurboMax] * effCapPct / 100ull;
+                if (want > nonTurboMax) want = nonTurboMax;
+                while (want > 0 && l.khz[want] > capKHz) --want;
             }
             if (want > cur[d]) {
                 cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
                 downNs[d] += ns;
-                // Hold M/P clusters longer (750 ms) to avoid cross-core migration drops on single-core bursts.
-                const uint64_t downHoldNs = (d > 0) ? (uint64_t)tune(3, 5000) * 1000000ull : 250000000ull;
+                const uint64_t downHoldNs = (d > 0) ? (uint64_t)tune(3, 5000) * 1000000ull : (eco ? 80000000ull : 200000000ull);
                 if ((cur[d] == l.count && !boostAllowed) || downNs[d] >= downHoldNs) {
                     cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
                 }
@@ -890,17 +902,24 @@ void governorThread(void *, wait_result_t) {
                 const uint64_t maxBusy = (busy[2] > busy[1] ? busy[2] : busy[1]) > busy[0]
                     ? (busy[2] > busy[1] ? busy[2] : busy[1]) : busy[0];
                 unsigned l3Want = 0;
-                if (framing || boost || maxBusy >= 650) {
+                if (!eco && (framing || boost || maxBusy >= 650)) {
                     l3Want = gL3Levels.count - 1;
-                } else if (maxBusy >= 120) {
-                    const uint64_t targetKHz = (uint64_t)gL3Levels.khz[gL3Levels.count - 1] * (maxBusy + 200) / 1000;
+                } else if (eco && maxBusy >= 850) {
+                    l3Want = gL3Levels.count - 1;
+                } else if (maxBusy >= (eco ? 200u : 120u)) {
+                    const uint64_t targetKHz = (uint64_t)gL3Levels.khz[gL3Levels.count - 1] * (maxBusy + (eco ? 100 : 200)) / 1000;
                     while (l3Want + 1 < gL3Levels.count && gL3Levels.khz[l3Want] < targetKHz) ++l3Want;
                 }
+                if (eco && maxBusy < 850) {
+                    const uint64_t l3Cap = (uint64_t)gL3Levels.khz[gL3Levels.count - 1] * 60 / 100;
+                    while (l3Want > 0 && gL3Levels.khz[l3Want] > l3Cap) --l3Want;
+                }
+                const uint64_t l3DownHold = eco ? 100000000ull : 250000000ull;
                 if (l3Want > l3Cur) {
                     l3Cur = l3Want; l3DownNs = 0; setL3Level(l3Cur);
                 } else if (l3Want < l3Cur) {
                     l3DownNs += ns;
-                    if (l3DownNs >= 250000000ull) {
+                    if (l3DownNs >= l3DownHold) {
                         l3Cur = l3Want; l3DownNs = 0; setL3Level(l3Cur);
                     }
                 } else {
@@ -929,16 +948,35 @@ void governorThread(void *, wait_result_t) {
                 __atomic_load_n(&armcpu_cpu_init_completed, __ATOMIC_ACQUIRE) != 0);
             uint32_t wantMask = 0xffu;
             if (parkEnabled && armReady && &sched_perfcontrol_update_recommended_cores) {
-                // Keep all 8 cores (including X4 prime) recommended while panel is on;
-                // only park to E-cores (0x07) when panel is off and deeply quiet.
-                const bool busyNow = !panelOff || framing || boost || busy[2] >= 200 || busy[1] >= 250 || busy[0] >= 500;
-                if (busyNow) {
+                if (panelOff) {
+                    const bool busyDark = framing || boost || busy[2] >= 200 || busy[1] >= 250 || busy[0] >= 500;
+                    if (busyDark) {
+                        parkQuietNs = 0;
+                        wantMask = eco ? 0x7fu : 0xffu;
+                    } else {
+                        parkQuietNs += ns;
+                        const uint64_t darkDelay = eco ? 400000000ull : 1000000000ull;
+                        wantMask = (parkQuietNs >= darkDelay) ? 0x07u : curRecMask;
+                    }
+                } else if (eco) {
+                    // SM7675 Low Power Mode: park Cortex-X4 prime core (0x7f = 3xA520 + 4xA720) to slash power & heat,
+                    // unparking X4 (0xff) only when A720 cluster is heavily saturated.
+                    if (busy[1] >= 800 || busy[2] >= 750) {
+                        parkQuietNs = 0;
+                        wantMask = 0xffu;
+                    } else if (curRecMask == 0xffu && (busy[1] >= 600 || busy[2] >= 500)) {
+                        parkQuietNs = 0;
+                        wantMask = 0xffu;
+                    } else if (curRecMask == 0xffu) {
+                        parkQuietNs += ns;
+                        wantMask = (parkQuietNs >= 400000000ull) ? 0x7fu : 0xffu;
+                    } else {
+                        parkQuietNs = 0;
+                        wantMask = 0x7fu;
+                    }
+                } else {
                     parkQuietNs = 0;
                     wantMask = 0xffu;
-                } else {
-                    parkQuietNs += ns;
-                    if (panelOff && parkQuietNs >= 1000000000ull) wantMask = 0x07u;
-                    else wantMask = curRecMask;
                 }
                 if (wantMask != curRecMask) {
                     sched_perfcontrol_update_recommended_cores(wantMask);
@@ -965,7 +1003,11 @@ void governorThread(void *, wait_result_t) {
             memTier = gMemBcm.tier;
             uint32_t wantTier = 0;
             const bool hiLoad = busy[2] >= 500 || busy[1] >= 500 || sumBusyPm >= 3000;
-            if (framing || boost) {
+            if (eco) {
+                if (busy[1] >= 850 || sumBusyPm >= 4000) wantTier = 2;
+                else if (framing || boost || busy[1] >= 300 || busy[0] >= 600 || sumBusyPm >= 1800) wantTier = 1;
+                memHiStreak = 0;
+            } else if (framing || boost) {
                 memHiStreak = 2;
                 wantTier = 2;
             } else if (hiLoad) {
@@ -976,7 +1018,7 @@ void governorThread(void *, wait_result_t) {
                 if (busy[2] >= 200 || busy[1] >= 200 || busy[0] >= 500 || sumBusyPm >= 1500) wantTier = 1;
             }
             gMemBcm.wantTier = wantTier;
-            const uint64_t memDownHoldNs = (gBrightSave && !framing && !boost) ? 240000000ull : 960000000ull;
+            const uint64_t memDownHoldNs = eco ? 120000000ull : ((gBrightSave && !framing && !boost) ? 240000000ull : 960000000ull);
             if (wantTier > memTier) {
                 memDownNs = 0;
                 if (applyMemBcmTier(wantTier)) memTier = wantTier;
@@ -1110,7 +1152,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     // latch that keeps a hot chip from its highest clocks.
     static volatile uint32_t once;
     if (__atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL)) return;
-    unsigned mode = 0, capMHz = 0, minMHz = 691, eMinMHz = 576, boostMs = 1200, frameMs = 400, framePct = 85, hidBoost = 1;
+    unsigned mode = 0, capMHz = 0, minMHz = 691, eMinMHz = 576, boostMs = 550, frameMs = 180, framePct = 85, hidBoost = 1;
     unsigned boostEn = 1, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
@@ -1124,6 +1166,9 @@ extern "C" void sheng_cpufreq_probe(void) {
     PE_parse_boot_argn("cpufreq-frame-pct", &framePct, sizeof(framePct));
     native_cpufreq_tune[1] = (int32_t)frameMs;
     native_cpufreq_tune[2] = (int32_t)(framePct > 100 ? 100 : framePct);
+    native_cpufreq_tune[3] = 250;
+    native_cpufreq_tune[4] = 100;
+    native_cpufreq_tune[5] = 0;
     gFloorKHz = minMHz * 1000;
     gEFloorKHz = eMinMHz * 1000;
     PE_parse_boot_argn("cpufreq-boost", &boostEn, sizeof(boostEn));

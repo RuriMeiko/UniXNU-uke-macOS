@@ -120,7 +120,10 @@ extern "C" int boot_log_export_put(uint32_t, uint32_t, uint32_t,
 extern "C" volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 /* Live GPU DCVS telemetry exported to UkeDpu9Sysctl.c (kern.unixnu_gpu_dcvs):
  * [0]=curLevel [1]=curMHz [2]=busyPct [3]=activeFloor [4]=effTop [5]=gpuTempMc [6]=earlyWakes [7]=thermalCaps */
-extern "C" { volatile int32_t native_gpu_dcvs_ext[8] = {}; }
+extern "C" {
+volatile int32_t native_gpu_dcvs_ext[8] = {};
+volatile int32_t native_gpu_dcvs_eco = 0;
+}
 static int gDcvsWakeEvent = 0;
 static volatile uint32_t gDcvsSleeping = 0;
 static volatile uint32_t gDcvsCurLevel = 0;
@@ -1851,11 +1854,16 @@ void gpuDcvsThread(void *, wait_result_t) {
         const bool clientRecent = clientAgeNs <= 80000000ull;
         const bool lightActive = sumBusy * 100 >= sumNs * 3 || clientRecent;
         const bool displayBound = (lightActive || active) && dispAgeNs <= 180000000ull;
-        const unsigned activeFloor = activeFloorCfg;
+        const bool gpuEco = __atomic_load_n(&native_gpu_dcvs_eco, __ATOMIC_RELAXED) != 0;
+        const unsigned ecoTop = gpuEco ? (activeFloorCfg > floor ? activeFloorCfg : floor) : kGpuTop;
+        const unsigned activeFloor = gpuEco ? floor : activeFloorCfg;
+        const uint64_t effIdleNs = gpuEco ? 200000000ull : idleNs;
+        __atomic_store_n(&gDcvsTopLevel, ecoTop, __ATOMIC_RELAXED);
+        __atomic_store_n(&gDcvsActiveFloor, activeFloor, __ATOMIC_RELAXED);
         unsigned want = cur, reason = 0;
         bool rested = false;
         if (sumBusy * 100 > sumNs * 70 || runNs >= 16000000ull || displayBound) {
-            want = kGpuTop; reason = 1;
+            want = ecoTop; reason = 1;
         } else if (gpuLevelFor(need * 11 / 10) > cur) {
             want = gpuLevelFor(need * 11 / 10); reason = 2;
         } else if (lightActive || spanActive) {
@@ -1863,14 +1871,14 @@ void gpuDcvsThread(void *, wait_result_t) {
             if (cur < minActive) {
                 want = minActive; reason = 2;
             } else if (cur > minActive && peak * 10 <= (uint64_t)kGpuMHz[cur - 1] * 8) {
-                if (++down >= 6 + hold) {want = cur - 1; reason = 3;}
+                if (++down >= (gpuEco ? 3u : 6u) + hold) {want = cur - 1; reason = 3;}
             } else {
                 down = 0;
             }
         } else {
             uint64_t quiet = 0;
             absolutetime_to_nanoseconds(t - idleSince, &quiet);
-            if (quiet >= idleNs) {want = floor; reason = 4; rested = true;}
+            if (quiet >= effIdleNs) {want = floor; reason = 4; rested = true;}
         }
         if (active || lightActive) idleSince = t;
         if (rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
@@ -1882,31 +1890,34 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (boostAbs && nowTouches != touches) {
             touches = nowTouches;
             if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
-            touchEnd = t + boostAbs;
+            touchEnd = t + (gpuEco ? (boostAbs / 4) : boostAbs);
         }
-        if (t < touchEnd) {want = kGpuTop; reason = 5;}
+        if (t < touchEnd) {want = ecoTop; reason = 5;}
         else if (t < wakeEnd) {
-            const unsigned wake = activeFloor > floor ? activeFloor : gpuLevelFor(684);
+            const unsigned wake = activeFloor > floor ? activeFloor : (gpuEco ? floor : gpuLevelFor(684));
             if (want < wake) {want = wake; reason = 6;}
         }
         /* Thermal cap using SM7675 TSENS1 gpuss-0..3 (THERMAL_GROUP_GPU = 4). */
         int32_t gpuMc = (-2147483647 - 1);
         if (&native_thermal_now) gpuMc = __atomic_load_n(&native_thermal_now[4], __ATOMIC_RELAXED);
-        unsigned effTop = kGpuTop;
+        unsigned effTop = ecoTop;
         if (gpuMc != (-2147483647 - 1)) {
             if (gpuMc >= maxMc) thermalCooling = true;
             else if (gpuMc <= maxMc - hystMc) thermalCooling = false;
             if (thermalCooling) {
-                effTop = activeFloor > floor ? activeFloor : (floor < kGpuTop ? floor + 1 : floor);
+                const unsigned thermCap = activeFloor > floor ? activeFloor : (floor < kGpuTop ? floor + 1 : floor);
+                if (thermCap < effTop) effTop = thermCap;
             } else if (gpuMc > maxMc - hystMc) {
                 const int32_t over = gpuMc - (maxMc - hystMc);
                 const unsigned coolFloor = activeFloor > floor ? activeFloor : floor;
                 const unsigned spanLvl = kGpuTop > coolFloor ? (kGpuTop - coolFloor) : 0u;
                 const unsigned drop = (unsigned)(((int64_t)over * spanLvl) / hystMc);
-                effTop = drop < spanLvl ? (kGpuTop - drop) : coolFloor;
+                const unsigned thermCap = drop < spanLvl ? (kGpuTop - drop) : coolFloor;
+                if (thermCap < effTop) effTop = thermCap;
             }
             if (want > effTop) { want = effTop; ++thermalCaps; }
         }
+        if (want > effTop) want = effTop;
         if (want < floor) {want = floor; reason = 7;}
         if (want != cur) {
             const bool voted = gpuVote(want);

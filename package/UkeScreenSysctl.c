@@ -254,3 +254,18 @@ static int uke_video_peek_sysctl SYSCTL_HANDLER_ARGS {
     return error ? error : SYSCTL_OUT(req, words, want[1] * sizeof words[0]);
 }
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_video_peek, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, uke_video_peek_sysctl, "S", "");
+
+//   kern.unixnu_amp_vol          FS19xx hardware SmartPA reg 0x16 high byte (0..255; 255 = 0xffc0 = 0 dB Android ODM max, 223 = -12 dB)
+extern uint32_t uke_audio_get_amp_vol(void) __attribute__((weak_import));
+extern void uke_audio_set_amp_vol(uint32_t vol) __attribute__((weak_import));
+static int uke_amp_vol_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+    int value = uke_audio_get_amp_vol ? (int)uke_audio_get_amp_vol() : 255;
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    if (value < 0 || value > 255) return EINVAL;
+    if (uke_audio_set_amp_vol) uke_audio_set_amp_vol((uint32_t)value);
+    return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_amp_vol, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, uke_amp_vol_sysctl, "I", "");

@@ -50,12 +50,12 @@ int main(void) {
         .idle_sec = 0, .now_ms = 1000, .mode = PAD7_MODE_AUTO,
     };
     Pad7PerfTarget t = pad7_perf_step(&st, &in);
-    CHECK(t.panel_hz == 144 && t.thermal == PAD7_THERMAL_NORMAL && t.frame_pct == 75 && t.sched_place == 59);
+    CHECK(t.panel_hz == 144 && t.thermal == PAD7_THERMAL_NORMAL && t.frame_pct == 85 && t.sched_place == 59);
 
     // The first touch after a pause must find 144 Hz
     in.idle_sec = 600; in.now_ms = 6500;
     t = pad7_perf_step(&st, &in);
-    CHECK(t.panel_hz == 144 && t.frame_pct == 75);
+    CHECK(t.panel_hz == 144 && t.frame_pct == 85);
 
     // 3. A GPU die at 70 C, as after any animation, changes nothing: the case is what counts
     in.idle_sec = 0; in.now_ms = 12000; in.gpu_temp_dC = 700;
@@ -103,21 +103,30 @@ int main(void) {
 
     in.now_ms = 42000; in.gpu_temp_dC = 620;
     t = pad7_perf_step(&st, &in);
-    CHECK(t.thermal == PAD7_THERMAL_NORMAL && t.panel_hz == 144 && t.frame_pct == 85);
+    CHECK(t.thermal == PAD7_THERMAL_NORMAL && t.panel_hz == 144 && t.frame_pct == 95);
 
-    // 5. Low battery <= 20% on battery caps AUTO to 120 Hz cool profile; plugging AC restores 144 Hz
+    // 5. Low battery <= 20% on battery caps AUTO to 120 Hz cool profile + eco; plugging AC restores 144 Hz
     in.mode = PAD7_MODE_AUTO; in.batt_pct = 18; in.on_battery = true; in.now_ms = 48000;
     t = pad7_perf_step(&st, &in);
-    CHECK(t.panel_hz == 120 && t.frame_pct == 45);
+    CHECK(t.panel_hz == 120 && t.frame_pct == 45 && t.cpu_eco == 1 && t.gpu_eco == 1 && t.cpu_cap_pct == 65);
 
     in.on_battery = false; in.now_ms = 54000;
     t = pad7_perf_step(&st, &in);
-    CHECK(t.panel_hz == 144);
+    CHECK(t.panel_hz == 144 && t.cpu_eco == 0 && t.gpu_eco == 0 && t.cpu_cap_pct == 100);
 
-    // 6. Screen off immediately drops boosts to floor
-    in.screen_off = true; in.now_ms = 55000;
+    // 5b. Real macOS Low Power Mode overrides even MAX mode immediately (bypassing Hz dwell) and enables SM7675 CPU/GPU eco
+    in.mode = PAD7_MODE_MAX; in.low_power_mode = true; in.now_ms = 54500;
     t = pad7_perf_step(&st, &in);
-    CHECK(t.panel_hz == 120 && t.touch_ms == 0 && t.frame_ms == 0 && t.frame_pct == 20 && t.hold_ms == 10);
+    CHECK(t.panel_hz == 120 && t.cpu_eco == 1 && t.gpu_eco == 1 && t.cpu_cap_pct == 65 && t.frame_pct == 40);
+
+    in.low_power_mode = false; in.now_ms = 60000;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.panel_hz == 144 && t.cpu_eco == 0 && t.gpu_eco == 0 && t.cpu_cap_pct == 100 && t.frame_pct == 95);
+
+    // 6. Screen off immediately drops boosts to floor + full eco
+    in.screen_off = true; in.now_ms = 61000;
+    t = pad7_perf_step(&st, &in);
+    CHECK(t.panel_hz == 120 && t.touch_ms == 0 && t.frame_ms == 0 && t.frame_pct == 20 && t.hold_ms == 10 && t.cpu_eco == 1 && t.gpu_eco == 1 && t.cpu_cap_pct == 50);
 
     printf("PASS pad7_perf_policy host tests: %u checks\n", gChecks);
     return 0;

@@ -15,6 +15,7 @@
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
 #include <errno.h>
+#include <notify.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -133,12 +134,44 @@ static void applyCct(void) {
     if (kelvin == 0 || (kelvin >= 3000 && kelvin <= 8000)) writeInt("kern.unixnu_dpu9_cct", kelvin);
 }
 
+// Read real macOS Low Power Mode state (powerd posts com.apple.system.lowpowermode = 0 or 1).
+static bool readLowPowerMode(void) {
+    static int tok = -1;
+    if (tok < 0) {
+        if (notify_register_check("com.apple.system.lowpowermode", &tok) != NOTIFY_STATUS_OK) {
+            tok = -1;
+            return false;
+        }
+    }
+    uint64_t state = 0;
+    if (notify_get_state(tok, &state) != NOTIFY_STATUS_OK) return false;
+    return state != 0;
+}
+
+// Enable Qualcomm Iris VPU33 hardware video decode once on boot after userspace is up (never blocks kernel boot).
+static void enableHardwareVideoOnce(void) {
+    static bool tried = false;
+    if (tried) return;
+    tried = true;
+    int vOn = 0;
+    if (readIntSysctl("kern.unixnu_video_on", &vOn) == 0 && vOn == 0) {
+        int one = 1;
+        (void)sysctlbyname("kern.unixnu_video_on", NULL, NULL, &one, sizeof one);
+    }
+    int pv = 0;
+    if (readIntSysctl("kern.vt_paravirt", &pv) == 0 && pv == 1) {
+        int one = 1;
+        (void)sysctlbyname("kern.vt_paravirt", NULL, NULL, &one, sizeof one);
+    }
+}
+
 // Written when what it says has changed (whole degrees), not at every look: this loop never ends and the file is on the flash.
 static void writeStateJson(const Pad7PerfInput *in, const Pad7PerfTarget *t) {
-    static char last[96];
+    static char last[128];
     char now[sizeof last], tmp[128];
-    snprintf(now, sizeof now, "%d %d %d %d %d %d %d", (int)in->mode, t->panel_hz, (int)t->thermal, in->gpu_temp_dC / 10,
-             in->batt_temp_dC / 10, in->batt_pct, in->on_battery | in->screen_off << 1);
+    snprintf(now, sizeof now, "%d %d %d %d %d %d %d %d %d %d", (int)in->mode, t->panel_hz, (int)t->thermal, in->gpu_temp_dC / 10,
+             in->batt_temp_dC / 10, in->batt_pct, in->on_battery | (in->screen_off << 1) | (in->low_power_mode << 2),
+             t->cpu_cap_pct, t->cpu_eco, t->gpu_eco);
     if (!strcmp(now, last)) return;
     strcpy(last, now);
     snprintf(tmp, sizeof tmp, "%s.tmp", kStateJson);
@@ -147,13 +180,16 @@ static void writeStateJson(const Pad7PerfInput *in, const Pad7PerfTarget *t) {
     fprintf(f,
             "{\"mode\":\"%s\",\"panel_hz\":%d,\"thermal\":%d,\"gpu_temp_dC\":%d,\"batt_temp_dC\":%d,"
             "\"gpu_busy_pct\":%d,\"gpu_mhz\":%d,\"batt_pct\":%d,\"on_battery\":%s,"
-            "\"screen_off\":%s,\"touch_ms\":%d,\"frame_pct\":%d,\"hold_ms\":%d}\n",
+            "\"screen_off\":%s,\"low_power_mode\":%s,\"touch_ms\":%d,\"frame_pct\":%d,\"hold_ms\":%d,"
+            "\"cpu_cap_pct\":%d,\"cpu_eco\":%d,\"gpu_eco\":%d}\n",
             pad7_mode_name(in->mode), t->panel_hz, (int)t->thermal,
             in->gpu_temp_dC == INT32_MIN ? -999 : in->gpu_temp_dC,
             in->batt_temp_dC == INT32_MIN ? -999 : in->batt_temp_dC,
             in->gpu_busy_pct, in->gpu_mhz, in->batt_pct,
             in->on_battery ? "true" : "false", in->screen_off ? "true" : "false",
-            t->touch_ms, t->frame_pct, t->hold_ms);
+            in->low_power_mode ? "true" : "false",
+            t->touch_ms, t->frame_pct, t->hold_ms,
+            t->cpu_cap_pct, t->cpu_eco, t->gpu_eco);
     fclose(f);
     chmod(tmp, 0644);
     rename(tmp, kStateJson);
@@ -193,16 +229,21 @@ int main(int argc, char **argv) {
         int screenOff = 0;
         if (readIntSysctl("kern.unixnu_screen_off", &screenOff) == 0) in.screen_off = screenOff != 0;
         readPower(&in.on_battery, &in.batt_pct);
+        in.low_power_mode = readLowPowerMode();
 
         in.idle_sec = readHidIdleSeconds();
 
         const Pad7PerfTarget target = pad7_perf_step(&st, &in);
         if (!dryRun) {
+            if (!once) enableHardwareVideoOnce();
             writeInt("kern.unixnu_sched_place", target.sched_place);
             writeInt("kern.unixnu_cpu_touch_ms", target.touch_ms);
             writeInt("kern.unixnu_cpu_frame_ms", target.frame_ms);
             writeInt("kern.unixnu_cpu_frame_pct", target.frame_pct);
             writeInt("kern.unixnu_cpu_hold_ms", target.hold_ms);
+            writeInt("kern.unixnu_cpu_cap_pct", target.cpu_cap_pct);
+            writeInt("kern.unixnu_cpu_eco", target.cpu_eco);
+            writeInt("kern.unixnu_gpu_eco", target.gpu_eco);
             writePanelHz(target.panel_hz);
             applyCct();
         }
@@ -210,11 +251,14 @@ int main(int argc, char **argv) {
             char gpu[16] = "?", batt[16] = "?";
             if (in.gpu_temp_dC != INT32_MIN) snprintf(gpu, sizeof gpu, "%.1f", in.gpu_temp_dC / 10.0);
             if (in.batt_temp_dC != INT32_MIN) snprintf(batt, sizeof batt, "%.1f", in.batt_temp_dC / 10.0);
-            printf("mode %s: %d Hz, heat tier %d (GPU %s C, battery %s C), idle %u s, screen %s, battery %d%% %s\n"
-                   "touch %d ms, drawing %d ms at %d%%, hold %d ms, placement %d%s\n",
-                   pad7_mode_name(in.mode), target.panel_hz, (int)target.thermal, gpu, batt, in.idle_sec,
+            printf("mode %s%s: %d Hz, heat tier %d (GPU %s C, battery %s C), idle %u s, screen %s, battery %d%% %s\n"
+                   "touch %d ms, drawing %d ms at %d%%, hold %d ms, cap %d%%, eco cpu=%d gpu=%d, placement %d%s\n",
+                   pad7_mode_name(in.mode), in.low_power_mode ? " [LowPowerMode]" : "",
+                   target.panel_hz, (int)target.thermal, gpu, batt, in.idle_sec,
                    in.screen_off ? "off" : "on", in.batt_pct, in.on_battery ? "discharging" : "plugged in",
-                   target.touch_ms, target.frame_ms, target.frame_pct, target.hold_ms, target.sched_place, dryRun ? " (nothing written)" : "");
+                   target.touch_ms, target.frame_ms, target.frame_pct, target.hold_ms,
+                   target.cpu_cap_pct, target.cpu_eco, target.gpu_eco,
+                   target.sched_place, dryRun ? " (nothing written)" : "");
             return 0;
         }
         writeStateJson(&in, &target);

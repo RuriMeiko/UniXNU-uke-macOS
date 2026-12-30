@@ -79,6 +79,9 @@ cmd_status() {
     kern.unixnu_cpu_frame_ms \
     kern.unixnu_cpu_frame_pct \
     kern.unixnu_cpu_hold_ms \
+    kern.unixnu_cpu_cap_pct \
+    kern.unixnu_cpu_eco \
+    kern.unixnu_gpu_eco \
     kern.unixnu_panel_hz \
     kern.unixnu_dpu9_cct \
     kern.unixnu_dpu9_truetone \
@@ -105,16 +108,16 @@ cmd_profile() {
   mode="${1:-}"
   case "$mode" in
     cool)
-      # Cool & battery-friendly: 120 Hz, short touch boost, low drawing floor, quick drop to E-cores
-      hz=120; touch_ms=120; frame_ms=40; frame_pct=45; hold_ms=40; place=59
+      # Cool & battery-friendly: 120 Hz, SM7675 X4 parked, GPU/CPU eco, 70% A720/X4 cap
+      hz=120; touch_ms=120; frame_ms=40; frame_pct=45; hold_ms=40; cap_pct=70; cpu_eco=1; gpu_eco=1; place=59
       ;;
     balanced)
-      # Daily driver default: 120 Hz, snappy touch boost, moderate drawing floor
-      hz=120; touch_ms=220; frame_ms=80; frame_pct=65; hold_ms=80; place=59
+      # Daily driver default: 120 Hz, snappy touch boost, 85% ceiling
+      hz=120; touch_ms=260; frame_ms=90; frame_pct=65; hold_ms=90; cap_pct=85; cpu_eco=0; gpu_eco=0; place=59
       ;;
     max)
-      # Maximum smoothness: 144 Hz, longer touch/frame boost, higher P/X4 floor
-      hz=144; touch_ms=350; frame_ms=150; frame_pct=85; hold_ms=140; place=59
+      # Maximum smoothness: 144 Hz, full touch/frame boost, full clocks
+      hz=144; touch_ms=900; frame_ms=250; frame_pct=95; hold_ms=400; cap_pct=100; cpu_eco=0; gpu_eco=0; place=59
       ;;
     *)
       echo "Usage: pad7-tune.sh profile <cool|balanced|max>" >&2
@@ -127,6 +130,9 @@ cmd_profile() {
   set_sysctl kern.unixnu_cpu_frame_ms "$frame_ms"
   set_sysctl kern.unixnu_cpu_frame_pct "$frame_pct"
   set_sysctl kern.unixnu_cpu_hold_ms "$hold_ms"
+  set_sysctl kern.unixnu_cpu_cap_pct "$cap_pct"
+  set_sysctl kern.unixnu_cpu_eco "$cpu_eco"
+  set_sysctl kern.unixnu_gpu_eco "$gpu_eco"
   set_sysctl kern.unixnu_panel_hz "$hz"
   if [ "$DRY_RUN" = "0" ]; then
     mkdir -p "$STATE_DIR"

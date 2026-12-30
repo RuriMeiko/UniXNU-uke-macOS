@@ -37,7 +37,8 @@ enum {
 #define RCG_CMD_ROOT_OFF (1u << 31)
 #define RCG_CFG 0x4u
 #define RCG_CFG_SRC_SEL_SHIFT 8
-#define RCG_CFG_MASK (0x1fu | (7u << 8) | (3u << 12) | (1u << 20))  /* hid (5 bits), source, mode, hw clock control */
+#define RCG_CFG_HW_CLK_CTRL (1u << 20)
+#define RCG_CFG_MASK (0x1fu | (7u << 8) | (3u << 12) | RCG_CFG_HW_CLK_CTRL)  /* hid (5 bits), source, mode, hw clock control */
 /* clk-branch */
 #define CBCR_ENABLE (1u << 0)
 #define CBCR_HWCG (1u << 1)
@@ -174,7 +175,7 @@ static bool rcg_shared_set(const struct sm7675_video_cc_io *io, uint32_t rcg, ui
 }
 static bool rcg_configure(const struct sm7675_video_cc_io *io, uint32_t rcg, uint32_t source, uint32_t pre_div)
 {
-    return rcg_shared_set(io, rcg, source << RCG_CFG_SRC_SEL_SHIFT | (2 * pre_div - 1));
+    return rcg_shared_set(io, rcg, source << RCG_CFG_SRC_SEL_SHIFT | (2 * pre_div - 1) | RCG_CFG_HW_CLK_CTRL);
 }
 /* clk_branch2 enable/disable; halt_check: 0 BRANCH_HALT (wait for CLK_OFF to follow), 1 BRANCH_HALT_SKIP. The wait is skipped in
  * hardware clock gating mode, as clk_branch_in_hwcg_mode does. */
@@ -278,7 +279,7 @@ bool sm7675_video_cc_hardware_on(const struct sm7675_video_cc_io *io, struct sm7
     if (!io || !s || !s->controller_on) return false;
     if (s->hardware_on) return true;
     if (!gdsc_on(io, Mvs0Gdscr)) return fail(s, Sm7675VideoStepMvs0Gdsc, rd(io, Sm7675VideoCc, Mvs0Gdscr + GDSC_CFG));
-    if (!branch(io, Sm7675VideoCc, Mvs0Cbcr, true, true, true))
+    if (!branch(io, Sm7675VideoCc, Mvs0Cbcr, true, false, true))
         return fail(s, Sm7675VideoStepHwClock, rd(io, Sm7675VideoCc, Mvs0Cbcr));
     s->hardware_on = true;
     return true;
@@ -328,7 +329,7 @@ bool sm7675_video_cc_controller_off(const struct sm7675_video_cc_io *io, struct 
     if (!s->controller_on) return true;
     if (!branch(io, Sm7675VideoCc, Mvs0cCbcr, false, false, false) ||
         !branch(io, Sm7675VideoGcc, GccVideoAxi0Cbcr, false, true, true) ||
-        !rcg_shared_set(io, Mvs0Rcg, 0))
+        !rcg_shared_set(io, Mvs0Rcg, RCG_CFG_HW_CLK_CTRL))
         return fail(s, Sm7675VideoStepPowerOff, rd(io, Sm7675VideoCc, Mvs0Rcg));
     pll_disable(io, Pll0);
     if (!gdsc_off(io, Mvs0cGdscr)) return fail(s, Sm7675VideoStepPowerOff, rd(io, Sm7675VideoCc, Mvs0cGdscr));

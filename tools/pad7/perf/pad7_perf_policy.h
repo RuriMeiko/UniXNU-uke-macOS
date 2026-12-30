@@ -32,6 +32,7 @@ typedef struct {
     int32_t batt_temp_dC;    // tenths of a degree C, INT32_MIN if unavailable
     bool on_battery;
     bool screen_off;
+    bool low_power_mode;     // macOS System Settings -> Battery -> Low Power Mode (com.apple.system.lowpowermode)
     uint32_t idle_sec;       // seconds since last HID user input
     uint64_t now_ms;         // monotonic milliseconds
     Pad7PerfMode mode;
@@ -43,6 +44,9 @@ typedef struct {
     int32_t frame_ms;
     int32_t frame_pct;
     int32_t hold_ms;
+    int32_t cpu_cap_pct;     // SM7675 A720/X4 ceiling % of non-turbo max (40..100)
+    int32_t cpu_eco;         // 0=snappy, 1=SM7675 Low Power Mode (park X4, no turbo, cap L3/DDR)
+    int32_t gpu_eco;         // 0=normal, 1=Adreno 732 Low Power Mode (cap top OPP, fast idle)
     int32_t sched_place;
     Pad7ThermalTier thermal;
 } Pad7PerfTarget;
@@ -162,7 +166,7 @@ static inline Pad7ThermalTier pad7_update_thermal(Pad7PerfState *st, int32_t gpu
 
 static inline Pad7PerfTarget pad7_perf_step(Pad7PerfState *st, const Pad7PerfInput *in) {
     pad7_update_thermal(st, in->gpu_temp_dC, in->batt_temp_dC);
-    Pad7PerfTarget out = {120, 220, 80, 65, 80, PAD7_SCHED_PLACE, st->thermal};
+    Pad7PerfTarget out = {120, 260, 90, 65, 90, 85, 0, 0, PAD7_SCHED_PLACE, st->thermal};
 
     // Dark screen: drop boosts to floor so background ticks stay on E-cores and cool.
     if (in->screen_off) {
@@ -171,6 +175,9 @@ static inline Pad7PerfTarget pad7_perf_step(Pad7PerfState *st, const Pad7PerfInp
         out.frame_ms = 0;
         out.frame_pct = 20;
         out.hold_ms = 10;
+        out.cpu_cap_pct = 50;
+        out.cpu_eco = 1;
+        out.gpu_eco = 1;
         st->current_hz = 120;
         st->last_hz_change_ms = in->now_ms;
         st->initialized = true;
@@ -180,32 +187,44 @@ static inline Pad7PerfTarget pad7_perf_step(Pad7PerfState *st, const Pad7PerfInp
     const bool low_batt = in->on_battery && in->batt_pct >= 0 && in->batt_pct <= PAD7_LOW_BATT_PCT;
     int32_t want_hz = 120;
 
-    switch (in->mode) {
+    // Real macOS Low Power Mode overrides AUTO/BALANCED/MAX so the system toggle genuinely cuts power & heat on SM7675.
+    if (in->low_power_mode) {
+        want_hz = 120;
+        out.touch_ms = 120; out.frame_ms = 40; out.frame_pct = 40; out.hold_ms = 35;
+        out.cpu_cap_pct = 65; out.cpu_eco = 1; out.gpu_eco = 1;
+    } else switch (in->mode) {
     case PAD7_MODE_COOL:
         want_hz = 120;
         out.touch_ms = 120; out.frame_ms = 40; out.frame_pct = 45; out.hold_ms = 40;
+        out.cpu_cap_pct = 70; out.cpu_eco = 1; out.gpu_eco = 1;
         break;
     case PAD7_MODE_BALANCED:
         want_hz = 120;
-        out.touch_ms = 220; out.frame_ms = 80; out.frame_pct = 65; out.hold_ms = 80;
+        out.touch_ms = 260; out.frame_ms = 90; out.frame_pct = 65; out.hold_ms = 90;
+        out.cpu_cap_pct = 85; out.cpu_eco = 0; out.gpu_eco = 0;
         break;
     case PAD7_MODE_MAX:
         want_hz = (st->thermal == PAD7_THERMAL_HOT) ? 120 : 144;
-        out.touch_ms = 350; out.frame_ms = 150; out.frame_pct = 85; out.hold_ms = 140;
+        // High responsiveness with fast enough drop-back so 1 Hz UI ticks do not pin clocks at 2.8 GHz while idle.
+        out.touch_ms = 900; out.frame_ms = 250; out.frame_pct = 95; out.hold_ms = 400;
+        out.cpu_cap_pct = 100; out.cpu_eco = 0; out.gpu_eco = 0;
         break;
     case PAD7_MODE_AUTO:
     default:
-        // AUTO: 144 Hz while thermally comfortable; 120 Hz when warm or on a low battery. Not for want of input: this daemon looks every
-        // two seconds, so the first touches after a pause would run at 120 Hz while the compositor paces itself for 144.
+        // AUTO: 144 Hz + full SM7675 burst while cool (snappy app launches, drops to idle in <0.5 s);
+        // 120 Hz + eco when warm or on low battery.
         if (st->thermal == PAD7_THERMAL_NORMAL && !low_batt) {
             want_hz = 144;
-            out.touch_ms = 280; out.frame_ms = 110; out.frame_pct = 75; out.hold_ms = 100;
+            out.touch_ms = 550; out.frame_ms = 180; out.frame_pct = 85; out.hold_ms = 250;
+            out.cpu_cap_pct = 100; out.cpu_eco = 0; out.gpu_eco = 0;
         } else if (low_batt) {
             want_hz = 120;
             out.touch_ms = 120; out.frame_ms = 40; out.frame_pct = 45; out.hold_ms = 40;
+            out.cpu_cap_pct = 65; out.cpu_eco = 1; out.gpu_eco = 1;
         } else {
             want_hz = 120;
             out.touch_ms = 200; out.frame_ms = 70; out.frame_pct = 60; out.hold_ms = 70;
+            out.cpu_cap_pct = 80; out.cpu_eco = 0; out.gpu_eco = 1;
         }
         break;
     }
@@ -215,16 +234,22 @@ static inline Pad7PerfTarget pad7_perf_step(Pad7PerfState *st, const Pad7PerfInp
         if (out.frame_pct > 55) out.frame_pct = 55;
         if (out.hold_ms > 50) out.hold_ms = 50;
         if (out.touch_ms > 180) out.touch_ms = 180;
+        if (out.cpu_cap_pct > 80) out.cpu_cap_pct = 80;
+        out.gpu_eco = 1;
     } else if (st->thermal == PAD7_THERMAL_HOT) {
         want_hz = 120;
         out.touch_ms = 80;
         out.frame_ms = 30;
         out.frame_pct = 35;
         out.hold_ms = 25;
+        out.cpu_cap_pct = 55;
+        out.cpu_eco = 1;
+        out.gpu_eco = 1;
     }
 
-    // Anti-oscillation dwell for panel timing switches (immediate on first tick or HOT safety drop).
-    if (!st->initialized || st->thermal == PAD7_THERMAL_HOT || want_hz == st->current_hz ||
+    // Anti-oscillation dwell for panel timing switches (immediate on first tick, LPM entry, or HOT safety drop).
+    if (!st->initialized || st->thermal == PAD7_THERMAL_HOT || (in->low_power_mode && want_hz != st->current_hz) ||
+        want_hz == st->current_hz ||
         (in->now_ms >= st->last_hz_change_ms && (in->now_ms - st->last_hz_change_ms) >= PAD7_HZ_DWELL_MS)) {
         if (want_hz != st->current_hz) st->last_hz_change_ms = in->now_ms;
         st->current_hz = want_hz;

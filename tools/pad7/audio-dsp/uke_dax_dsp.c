@@ -108,7 +108,7 @@ static void rebuild_filters(UkeDaxDsp *dsp) {
     const float dialog_db = spec->dialog_en ? ((float)spec->dialog_amt * 0.25f) : (dsp->profile == UKE_AUDIO_PROFILE_VOICE ? 2.5f : 0.0f);
 
     for (int ch = 0; ch < 2; ++ch) {
-        biquad_highpass(&dsp->eq[ch][0], fs, 68.0f, 0.7071f);
+        biquad_highpass(&dsp->eq[ch][0], fs, 82.0f, 0.7071f);
         biquad_peaking(&dsp->eq[ch][1], fs, 175.0f, 1.1f, bass_gain);
         biquad_peaking(&dsp->eq[ch][2], fs, 520.0f, 0.9f, mid_cut);
         biquad_peaking(&dsp->eq[ch][3], fs, 1313.0f, 1.4f, pres_gain);
@@ -120,19 +120,24 @@ static void rebuild_filters(UkeDaxDsp *dsp) {
         biquad_peaking(&dsp->eq[ch][9], fs, 2600.0f, 1.1f, dialog_db);
     }
 
-    // Gentle M/S widening for Movie virtualizer; restrained makeup gain to protect FS19xx amps.
+    // Gentle M/S widening for Movie virtualizer; apply Xiaomi ODM volmax makeup gain to compensate
+    // for the 20-band speaker EQ midrange cuts (-5.7 dB @ 520 Hz, -9.8 dB @ 3.9 kHz) and match
+    // Android Dolby Atmos loudness (FS19xx hardware thermal/excursion protection + peak limiter guard peaks).
     dsp->width = spec->virt_en ? (1.0f + 0.04f * (float)spec->surround_boost) : 1.0f;
     const float volmax_db = (float)spec->volmax_q4 / 16.0f;
-    // Cap boost conservatively at +3.0 dB so limiter stays transparent on normal music
-    const float safe_db = volmax_db > 3.0f ? 3.0f : (volmax_db < 0.0f ? 0.0f : volmax_db);
-    dsp->makeup_linear = db_to_lin(safe_db * 0.5f);
+    // Dynamic=+5.0 dB, Movie=+4.0 dB, Voice=+3.0 dB, Music=+2.5 dB (capped at +6.0 dB).
+    float target_db = volmax_db;
+    if (dsp->profile == UKE_AUDIO_PROFILE_MUSIC && target_db < 2.5f) target_db = 2.5f;
+    if (dsp->profile == UKE_AUDIO_PROFILE_VOICE && target_db < 3.0f) target_db = 3.0f;
+    const float safe_db = target_db > 6.0f ? 6.0f : (target_db < 0.0f ? 0.0f : target_db);
+    dsp->makeup_linear = db_to_lin(safe_db);
 }
 
 void uke_dax_init(UkeDaxDsp *dsp, float sample_rate, UkeAudioProfile profile) {
     memset(dsp, 0, sizeof *dsp);
     dsp->sample_rate = sample_rate > 8000.0f ? sample_rate : (float)UKE_DAX_SAMPLE_RATE;
     dsp->rotation = UKE_ROT_0;
-    dsp->limiter_ceiling = 0.89125f; // -1.0 dBFS safety ceiling for FS19xx speaker amps
+    dsp->limiter_ceiling = 0.955f; // -0.4 dBFS ceiling; FS19xx SmartPA handles hardware excursion/thermal protection
     dsp->profile = profile;
     rebuild_filters(dsp);
 }

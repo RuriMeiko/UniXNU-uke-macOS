@@ -87,9 +87,11 @@ static void check_power_on(void)
     assert(sm7675_video_cc_controller_on(&io, &s));
     assert((m.cc[0x0000 / 4] & 1) && m.cc[0x0004 / 4] == 1 && (m.cc[0x0018 / 4] & 7) == 7);
     assert((m.cc[0x8004 / 4] & 0x71f) == (1u << 8 | 1u));    /* PLL0, pre-divider 1 */
+    assert((m.cc[0x8004 / 4] & (1u << 20)) != 0);             /* HW_CLK_CTRL_MODE */
     assert(!(m.cc[0x8000 / 4] & 2));                          /* force enable released */
     assert((m.gcc[0x32018 / 4] & 5) == 1);                    /* AXI on, reset released */
     assert(sm7675_video_cc_hardware_on(&io, &s));
+    assert((m.cc[0x80b8 / 4] & (1u << 31)) == 0);             /* MVS0 clock running in SW mode */
     /* MVS0C domain powered (collapse cleared, then retention), then its clock */
     assert(m.order[0] == 0x804cu && m.order[1] == 0x804cu && m.order[2] == 0x8064u && m.order[3] == 0x8064u && m.order[4] == (0x8064u | 1u << 31));
     assert(sm7675_video_cc_hardware_mode(&io, &s, true) && (m.cc[0x80a4 / 4] & 2));

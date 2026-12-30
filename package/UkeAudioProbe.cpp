@@ -98,6 +98,10 @@ struct UkeAudio {
     uint32_t inFlight = 0;
     uint64_t capNext = 0, capDone = 0, capPos = 0;
     uint32_t capInFlight = 0;
+    // FS19xx hardware digital volume high byte for reg 0x16 ((vol << 8) | 0x00c0).
+    // 0xff -> 0xffc0 (0x3ff << 6 = 0.0 dB, matching Xiaomi Pad 7 Android ODM Music preset).
+    volatile uint32_t ampVol = 0xffu;
+    volatile uint32_t ampVolDirty = 0u;
 } gAudio;
 
 uint64_t nowMs() {
@@ -365,7 +369,8 @@ bool fs19xxPowerUpAll() {
         fs19xxWrite16(addr, 0x0bu, 0x0000u);
         if (ok) ok = fs19xxWrite16(addr, 0x11u, 0x00efu);
         if (ok) ok = fs19xxWrite16(addr, 0x10u, 0x0000u);
-        if (ok) ok = fs19xxWrite16(addr, 0x16u, (0xdfu << 8) | 0x00c0u);
+        const uint32_t vol = __atomic_load_n(&gAudio.ampVol, __ATOMIC_ACQUIRE) & 0xffu;
+        if (ok) ok = fs19xxWrite16(addr, 0x16u, (uint16_t)((vol << 8) | 0x00c0u));
         if (ok) ok = fs19xxWrite16(addr, 0x30u, 0x0310u);
         if (ok) ++okCount;
     }
@@ -968,6 +973,13 @@ void serve(uint32_t ms) {
             if (!(want & ShengAudioOutputRunning) && gAudio.running) stopOutput();
             if ((want & ShengAudioInputRunning) && !gAudio.capturing) startInput();
             if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
+            if (gAudio.running && __atomic_exchange_n(&gAudio.ampVolDirty, 0u, __ATOMIC_ACQ_REL)) {
+                const uint32_t vol = __atomic_load_n(&gAudio.ampVol, __ATOMIC_ACQUIRE) & 0xffu;
+                const uint16_t regVal = (uint16_t)((vol << 8) | 0x00c0u);
+                for (unsigned i = 0; i < 4; ++i) {
+                    if (gAudio.ampMask & (1u << i)) fs19xxWrite16(kAmpAddr[i], 0x16u, regVal);
+                }
+            }
         }
         ArAnswer a;
         if (nextAnswer(a, (gAudio.running || gAudio.capturing) ? 20u : 200u)) handleAsync(a);
@@ -1040,6 +1052,16 @@ extern "C" int sheng_audio_request(uint32_t selector) {
     if (selector == ShengAudioStartInput) { __atomic_or_fetch(&gAudio.want, ShengAudioInputRunning, __ATOMIC_ACQ_REL); return 0; }
     if (selector == ShengAudioStopInput) { __atomic_and_fetch(&gAudio.want, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL); return 0; }
     return -1;
+}
+
+extern "C" uint32_t uke_audio_get_amp_vol(void) {
+    return __atomic_load_n(&gAudio.ampVol, __ATOMIC_ACQUIRE) & 0xffu;
+}
+
+extern "C" void uke_audio_set_amp_vol(uint32_t vol) {
+    if (vol > 0xffu) vol = 0xffu;
+    __atomic_store_n(&gAudio.ampVol, vol, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAudio.ampVolDirty, 1u, __ATOMIC_RELEASE);
 }
 
 extern "C" void uke_audio_probe(void) {

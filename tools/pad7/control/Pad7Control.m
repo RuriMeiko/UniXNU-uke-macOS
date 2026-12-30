@@ -267,6 +267,7 @@ static int readSysctlInt(const char *name, int fallback) {
     NSString *tempStr = @"--";
     NSInteger batt = -1;
     NSString *body = @"";
+    BOOL lowPower = NO;
 
     NSData *data = [NSData dataWithContentsOfFile:kPerfStatePath];
     if (data) {
@@ -274,6 +275,7 @@ static int readSysctlInt(const char *name, int fallback) {
         if ([j isKindOfClass:[NSDictionary class]]) {
             if ([j[@"mode"] isKindOfClass:[NSString class]]) mode = j[@"mode"];
             if ([j[@"panel_hz"] respondsToSelector:@selector(integerValue)]) hz = [j[@"panel_hz"] integerValue];
+            if ([j[@"low_power_mode"] respondsToSelector:@selector(boolValue)]) lowPower = [j[@"low_power_mode"] boolValue];
             if ([j[@"gpu_temp_dC"] respondsToSelector:@selector(integerValue)]) {
                 NSInteger dC = [j[@"gpu_temp_dC"] integerValue];
                 if (dC > -500) tempStr = [NSString stringWithFormat:@"%.0f°C", dC / 10.0];
@@ -297,10 +299,13 @@ static int readSysctlInt(const char *name, int fallback) {
     }
 
     // The menu bar is drawn again only when the text differs.
-    NSString *title = [NSString stringWithFormat:@"%@ %ldHz", tempStr, (long)hz];
+    NSString *title = lowPower
+        ? [NSString stringWithFormat:@"%@ %ldHz ECO", tempStr, (long)hz]
+        : [NSString stringWithFormat:@"%@ %ldHz", tempStr, (long)hz];
     if (![self.statusItem.button.title isEqualToString:title]) self.statusItem.button.title = title;
     NSString *battText = batt >= 0 ? [NSString stringWithFormat:@" · Pin %ld%%", (long)batt] : @"";
-    self.telemetryItem.title = [NSString stringWithFormat:@"GPU %@%@ · %ld Hz%@", tempStr, body, (long)hz, battText];
+    NSString *lpmText = lowPower ? @" · Tiết kiệm pin" : @"";
+    self.telemetryItem.title = [NSString stringWithFormat:@"GPU %@%@ · %ld Hz%@%@", tempStr, body, (long)hz, battText, lpmText];
 
     self.modeAutoItem.state = [mode isEqualToString:@"auto"] ? NSControlStateValueOn : NSControlStateValueOff;
     self.modeCoolItem.state = [mode isEqualToString:@"cool"] ? NSControlStateValueOn : NSControlStateValueOff;

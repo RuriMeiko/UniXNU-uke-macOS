@@ -29,9 +29,10 @@ extern void uke_dpu9_format_dma_diag(char *buf, size_t cap);
 extern void uke_dpu9_format_ctl_dump(char *buf, size_t cap);
 extern void uke_dpu9_format_pipe_dump(char *buf, size_t cap);
 extern volatile int32_t native_gpu_dcvs_ext[8];
+extern volatile int32_t native_gpu_dcvs_eco;
 extern volatile uint32_t native_gpu_llcc[16];
 extern volatile uint32_t native_cpufreq_sched_ext[12];
-extern volatile int32_t native_cpufreq_tune[4];
+extern volatile int32_t native_cpufreq_tune[6];
 extern volatile uint32_t native_legacy_swap_accepted_count;
 extern volatile uint32_t native_legacy_swap_rejected_count;
 extern volatile uint32_t native_legacy_rej_reason;
@@ -94,14 +95,15 @@ static int uke_gpu_dcvs_sysctl SYSCTL_HANDLER_ARGS {
     const int32_t mc = native_gpu_dcvs_ext[5];
     const int n = (mc == (-2147483647 - 1))
         ? snprintf(buf, sizeof(buf),
-            "lvl=%d mhz=%d busy=%d%% active_floor=%d eff_top=%d temp=na early_wakes=%d therm_caps=%d",
+            "lvl=%d mhz=%d busy=%d%% active_floor=%d eff_top=%d temp=na early_wakes=%d therm_caps=%d eco=%d",
             native_gpu_dcvs_ext[0], native_gpu_dcvs_ext[1], native_gpu_dcvs_ext[2],
-            native_gpu_dcvs_ext[3], native_gpu_dcvs_ext[4], native_gpu_dcvs_ext[6], native_gpu_dcvs_ext[7])
+            native_gpu_dcvs_ext[3], native_gpu_dcvs_ext[4], native_gpu_dcvs_ext[6], native_gpu_dcvs_ext[7],
+            (int)native_gpu_dcvs_eco)
         : snprintf(buf, sizeof(buf),
-            "lvl=%d mhz=%d busy=%d%% active_floor=%d eff_top=%d temp=%d.%dC early_wakes=%d therm_caps=%d",
+            "lvl=%d mhz=%d busy=%d%% active_floor=%d eff_top=%d temp=%d.%dC early_wakes=%d therm_caps=%d eco=%d",
             native_gpu_dcvs_ext[0], native_gpu_dcvs_ext[1], native_gpu_dcvs_ext[2],
             native_gpu_dcvs_ext[3], native_gpu_dcvs_ext[4], mc / 1000, (mc < 0 ? -mc : mc) % 1000 / 100,
-            native_gpu_dcvs_ext[6], native_gpu_dcvs_ext[7]);
+            native_gpu_dcvs_ext[6], native_gpu_dcvs_ext[7], (int)native_gpu_dcvs_eco);
     if (n <= 0) return ENOTSUP;
     const size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
     return SYSCTL_OUT(req, buf, len + 1);
@@ -157,13 +159,14 @@ static int uke_cpu_sched_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
     char buf[256];
     const int n = snprintf(buf, sizeof(buf),
-        "d0=%u/%uMHz d1=%u/%uMHz d2=%u/%uMHz l3=%u/%uMHz mem_tier=%u rec_mask=0x%02x rec_chg=%u d2_busy=%u",
+        "d0=%u/%uMHz d1=%u/%uMHz d2=%u/%uMHz l3=%u/%uMHz mem_tier=%u rec_mask=0x%02x rec_chg=%u d2_busy=%u cap=%d%% eco=%d",
         native_cpufreq_sched_ext[8], native_cpufreq_sched_ext[0],
         native_cpufreq_sched_ext[9], native_cpufreq_sched_ext[1],
         native_cpufreq_sched_ext[10], native_cpufreq_sched_ext[2],
         native_cpufreq_sched_ext[3], native_cpufreq_sched_ext[4],
         native_cpufreq_sched_ext[5], native_cpufreq_sched_ext[6],
-        native_cpufreq_sched_ext[7], native_cpufreq_sched_ext[11]);
+        native_cpufreq_sched_ext[7], native_cpufreq_sched_ext[11],
+        (int)native_cpufreq_tune[4], (int)native_cpufreq_tune[5]);
     if (n <= 0) return ENOTSUP;
     const size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
     return SYSCTL_OUT(req, buf, len + 1);
@@ -179,6 +182,9 @@ SYSCTL_INT(_kern, OID_AUTO, unixnu_cpu_touch_ms, CTLFLAG_RW | CTLFLAG_LOCKED, (i
 SYSCTL_INT(_kern, OID_AUTO, unixnu_cpu_frame_ms, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&native_cpufreq_tune[1], 0, "ms a frame counts as drawing");
 SYSCTL_INT(_kern, OID_AUTO, unixnu_cpu_frame_pct, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&native_cpufreq_tune[2], 0, "clock floor while drawing, % of max");
 SYSCTL_INT(_kern, OID_AUTO, unixnu_cpu_hold_ms, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&native_cpufreq_tune[3], 0, "ms A720/X4 clocks are held after load drops");
+SYSCTL_INT(_kern, OID_AUTO, unixnu_cpu_cap_pct, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&native_cpufreq_tune[4], 0, "SM7675 A720/X4 frequency ceiling, % of non-turbo max (40..100)");
+SYSCTL_INT(_kern, OID_AUTO, unixnu_cpu_eco, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&native_cpufreq_tune[5], 0, "SM7675 Low Power Mode (0=normal, 1=park X4, disable turbo, cap L3/DDR)");
+SYSCTL_INT(_kern, OID_AUTO, unixnu_gpu_eco, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&native_gpu_dcvs_eco, 0, "Adreno 732 GPU Low Power Mode (0=normal, 1=cap top OPP & fast idle)");
 
 static int uke_dpu9_cct_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
