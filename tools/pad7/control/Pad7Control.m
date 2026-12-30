@@ -224,14 +224,25 @@ static int readSysctlInt(const char *name, int fallback) {
 
 - (void)lockAndBlank:(id)sender {
     (void)sender;
-    void *login = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_NOW);
+    void *login = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY);
     NSFileManager *fm = [NSFileManager defaultManager];
-    BOOL useOpd = [fm fileExistsAtPath:@"/Library/Application Support/org.unixnu.OPDUnlock/vault.json"] &&
-                  [fm fileExistsAtPath:@"/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle"];
-    int (*fn)(void) = NULL;
-    if (login && useOpd) fn = (int (*)(void))dlsym(login, "SACSwitchToLoginWindow");
-    if (login && !fn) fn = (int (*)(void))dlsym(login, "SACLockScreenImmediate");
-    if (fn) fn();
+    // Note: /Library/Application Support/org.unixnu.OPDUnlock is 0700 root:wheel, so check the plugin + world-accessible daemon socket.
+    BOOL useOpd = [fm fileExistsAtPath:@"/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle"] &&
+                  [fm fileExistsAtPath:@"/var/run/org.unixnu.opdunlock.sock"];
+    if (login && useOpd) {
+        NSDictionary *sess = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+        NSNumber *onConsole = sess ? sess[(__bridge NSString *)kCGSessionOnConsoleKey] : nil;
+        if (!onConsole || onConsole.boolValue) {
+            void (*sw)(void) = (void (*)(void))dlsym(login, "SACSwitchToLoginWindow");
+            if (sw) sw();
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            [self runShell:@"/usr/bin/pmset displaysleepnow"];
+        });
+        return;
+    }
+    int (*lockFn)(void) = login ? (int (*)(void))dlsym(login, "SACLockScreenImmediate") : NULL;
+    if (lockFn) lockFn();
     [self runShell:@"/usr/bin/pmset displaysleepnow"];
 }
 
