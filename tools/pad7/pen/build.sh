@@ -5,9 +5,9 @@ OUT=${1:-"$DIR/build"}
 mkdir -p "$OUT"
 
 # 1. Build pad7-pen-hover (root LaunchDaemon, Novatek SPI -> HID Digitizer)
-clang -O2 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=15.0 \
+clang -O2 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=14.0 \
   -c "$DIR/piano/piano-pen-frame.c" -o "$OUT/piano-pen-frame.o"
-clang++ -O2 -std=c++20 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=15.0 \
+clang++ -O2 -std=c++20 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=14.0 \
   -I "$DIR/piano" -I "$DIR/../../../package" \
   "$DIR/pad7-pen-hover.cpp" \
   "$DIR/piano/piano-pen-core.cpp" \
@@ -23,9 +23,9 @@ echo "Built $OUT/pad7-pen-hover ($(stat -f%z "$OUT/pad7-pen-hover" 2>/dev/null |
 APP="$OUT/Pad7PenRadio.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
-clang -O2 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=15.0 \
+clang -O2 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=14.0 \
   -c "$DIR/UkePenRadioProtocol.c" -o "$OUT/UkePenRadioProtocol.o"
-clang++ -fobjc-arc -O2 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=15.0 \
+clang++ -fobjc-arc -O2 -Wall -Wextra -Werror -arch arm64 -mmacosx-version-min=14.0 \
   -I "$DIR" -I "$DIR/../../../package" \
   "$DIR/pad7-pen-radio.mm" \
   "$OUT/UkePenRadioProtocol.o" \

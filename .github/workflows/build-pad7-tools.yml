@@ -12,7 +12,7 @@ on:
 
 jobs:
   build-pad7-tools:
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -20,7 +20,7 @@ jobs:
       - name: Build uke-screend
         run: |
           mkdir -p out
-          clang -arch arm64 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror \
+          clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror \
             tools/screend/uke-screend.c \
             -framework IOKit -framework CoreFoundation -framework CoreGraphics \
             -o out/uke-screend
