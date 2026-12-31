@@ -82,8 +82,11 @@ def load_record(candidates, kind):
     raise SystemExit(f'No {kind} compile record found (tried {", ".join(candidates)})')
 
 
+BITCODE_FLAGS = ('-flto', '-fno-lto', '-emit-llvm', '-fembed-bitcode')
+
+
 def compile_unit(source, record, obj, extra, language):
-    args = list(record['arguments'])
+    args = [a for a in record['arguments'] if not a.startswith(BITCODE_FLAGS)]
     out = []
     i = 0
     while i < len(args):
@@ -169,21 +172,24 @@ def main():
         '-I', str(component / 'out/linux'),
         '-I', str(kits),
     ]
+    # XNU EL1 runs with CPACR_EL1.FPEN=0 (FP/SIMD disabled); forbid NEON/FP codegen
+    # (otherwise clang emits ldp/stp q0,q1 for struct copies like smmu_plan -> instant FP trap).
+    nofp_flags = ['-mno-implicit-float', '-mgeneral-regs-only']
     objects = []
     for source in bsd_sources + board_c_sources:
         obj = OUT / (source.stem + '.o')
         compile_unit(source, bsd_record, obj,
-                     kernel_includes + bt_includes + ['-DKERNEL', '-Wno-sign-compare'], 'c')
+                     kernel_includes + bt_includes + ['-DKERNEL', '-Wno-sign-compare'] + nofp_flags, 'c')
         objects.append(obj)
     for source in osfmk_c_sources:
         obj = OUT / (source.stem + '.o')
         compile_unit(source, c_record, obj,
-                     kernel_includes + bt_includes + ['-DKERNEL'], 'c')
+                     kernel_includes + bt_includes + ['-DKERNEL'] + nofp_flags, 'c')
         objects.append(obj)
     for source in cxx_sources:
         obj = OUT / (source.stem + '.o')
         compile_unit(source, cxx_record, obj,
-                     kernel_includes + bt_includes + ['-DKERNEL'], 'c++')
+                     kernel_includes + bt_includes + ['-DKERNEL'] + nofp_flags, 'c++')
         objects.append(obj)
 
     archive = OUT / 'libQcaBluetooth.a'

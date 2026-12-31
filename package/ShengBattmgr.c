@@ -129,9 +129,12 @@ uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
 static void skip_to_wanted(ShengBattmgr *b)
 {
     while (b->cursor < BmFields) {
-        /* Only query pen BLE MAC when Hall3 confirms a pen is magnetically docked (0 = docked). */
-        if (b->cursor >= BmPenMacLow &&
-            (!(b->valid & (UINT64_C(1) << BmPenHall3)) || b->value[BmPenHall3] != 0)) {
+        /* Query pen BLE MAC whenever Hall3 (P81c) or ReverseState 1..3 (M80p) confirms a docked pen. */
+        const int pen_docked =
+            ((b->valid & (UINT64_C(1) << BmPenHall3)) && b->value[BmPenHall3] == 0) ||
+            ((b->valid & (UINT64_C(1) << BmPenReverseState)) &&
+             b->value[BmPenReverseState] >= 1 && b->value[BmPenReverseState] <= 3);
+        if (b->cursor >= BmPenMacLow && !pen_docked) {
             b->cursor = BmFields;
             break;
         }

@@ -9,6 +9,7 @@
 #include <string.h>
 
 extern int boot_reset_mark_bootloader(char *text, unsigned cap);   // BootReset.c
+extern int boot_reset_clear_bootloader(char *text, unsigned cap);  // BootReset.c
 
 static char uke_next_boot_text[96] = "0";
 
@@ -20,8 +21,13 @@ static int uke_next_boot_sysctl SYSCTL_HANDLER_ARGS {
   if (req->newlen < 1 || req->newlen >= sizeof in) return EINVAL;
   const int error = SYSCTL_IN(req, in, req->newlen);
   if (error) return error;
-  if (in[0] != '1') return EINVAL;
-  return boot_reset_mark_bootloader(uke_next_boot_text, sizeof uke_next_boot_text) ? EIO : 0;
+  if (in[0] == '1') {
+    return boot_reset_mark_bootloader(uke_next_boot_text, sizeof uke_next_boot_text) ? EIO : 0;
+  }
+  if (in[0] == '0') {
+    return boot_reset_clear_bootloader(uke_next_boot_text, sizeof uke_next_boot_text) ? EIO : 0;
+  }
+  return EINVAL;
 }
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_next_boot, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, uke_next_boot_sysctl, "A",
-            "write 1: the next restart enters fastboot");
+            "write 1: next restart enters fastboot; write 0: normal boot");

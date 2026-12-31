@@ -14,6 +14,7 @@ static NSString *const kPerfStatePath = @"/tmp/pad7_perf_state.json";
 static NSString *const kModeFilePath  = @"/var/db/pad7-tune/perf-mode";
 static NSString *const kTuneToolPath  = @"/usr/local/bin/pad7-tune.sh";
 static NSString *const kCctFilePath   = @"/var/db/pad7-tune/cct";
+static NSString *const kAutoBrightPath= @"/var/db/pad7-tune/auto-brightness";
 static NSString *const kIccToolPath   = @"/usr/local/bin/pad7-set-icc";
 static NSString *const kWallToolPath  = @"/usr/local/bin/pad7-wallpaper";
 
@@ -49,6 +50,8 @@ static int readSysctlInt(const char *name, int fallback) {
 @property (strong) NSMenuItem *modeCoolItem;
 @property (strong) NSMenuItem *modeBalItem;
 @property (strong) NSMenuItem *modeMaxItem;
+@property (strong) NSMenuItem *autoBrightItem;
+@property (strong) NSMenuItem *trueToneItem;
 @property (strong) NSArray<NSMenuItem *> *soundItems;
 @property (strong) NSTimer *timer;
 @end
@@ -80,9 +83,11 @@ static int readSysctlInt(const char *name, int fallback) {
     [menu addItem:[NSMenuItem separatorItem]];
 
     // Display color & eye comfort
-    NSMenuItem *colorHeader = [[NSMenuItem alloc] initWithTitle:@"Màu màn hình" action:nil keyEquivalent:@""];
+    NSMenuItem *colorHeader = [[NSMenuItem alloc] initWithTitle:@"Màn hình, Độ sáng tự động & Màu" action:nil keyEquivalent:@""];
     colorHeader.enabled = NO;
     [menu addItem:colorHeader];
+    self.autoBrightItem = [self addItem:menu title:@"  Độ sáng tự động (ALS)" action:@selector(toggleAutoBright:)];
+    self.trueToneItem   = [self addItem:menu title:@"  True Tone tự động (theo ánh sáng phòng)" action:@selector(setCctAuto:)];
     [self addItem:menu title:@"  Tấm nền Tianma (0a)" action:@selector(setColorTianma:)];
     [self addItem:menu title:@"  Tấm nền CSOT (0b)" action:@selector(setColorCsot:)];
     [self addItem:menu title:@"  Display P3 mặc định của Apple" action:@selector(setColorP3:)];
@@ -195,8 +200,20 @@ static int readSysctlInt(const char *name, int fallback) {
     (void)sender;
     [self runShell:[NSString stringWithFormat:@"'%@' set '/System/Library/ColorSync/Profiles/Display P3.icc'", kIccToolPath]];
 }
-- (void)setCctWarm:(id)sender    { (void)sender; [self applyCct:@"5000"]; }
-- (void)setCctNeutral:(id)sender { (void)sender; [self applyCct:@"0"]; }
+- (void)setCctAuto:(id)sender    { (void)sender; [self applyCct:@"auto"]; [self refreshTelemetry]; }
+- (void)setCctWarm:(id)sender    { (void)sender; [self applyCct:@"5000"]; [self refreshTelemetry]; }
+- (void)setCctNeutral:(id)sender { (void)sender; [self applyCct:@"0"]; [self refreshTelemetry]; }
+
+- (void)toggleAutoBright:(id)sender {
+    (void)sender;
+    NSString *cur = [NSString stringWithContentsOfFile:kAutoBrightPath encoding:NSUTF8StringEncoding error:nil];
+    BOOL on = !cur || [cur intValue] != 0;
+    NSString *next = on ? @"0\n" : @"1\n";
+    if (![self write:next to:kAutoBrightPath]) {
+        [self runShell:[NSString stringWithFormat:@"printf '%s' | sudo -n tee '%@' >/dev/null", on ? "0\\n" : "1\\n", kAutoBrightPath]];
+    }
+    [self refreshTelemetry];
+}
 
 - (void)setSound:(NSMenuItem *)sender {
     CFStringRef name = (__bridge CFStringRef)kSoundNames[sender.tag];
@@ -311,6 +328,11 @@ static int readSysctlInt(const char *name, int fallback) {
     self.modeCoolItem.state = [mode isEqualToString:@"cool"] ? NSControlStateValueOn : NSControlStateValueOff;
     self.modeBalItem.state  = [mode isEqualToString:@"balanced"] ? NSControlStateValueOn : NSControlStateValueOff;
     self.modeMaxItem.state  = [mode isEqualToString:@"max"] ? NSControlStateValueOn : NSControlStateValueOff;
+    NSString *ab = [NSString stringWithContentsOfFile:kAutoBrightPath encoding:NSUTF8StringEncoding error:nil];
+    BOOL abOn = !ab || [ab intValue] != 0;
+    self.autoBrightItem.state = abOn ? NSControlStateValueOn : NSControlStateValueOff;
+    NSString *cct = [NSString stringWithContentsOfFile:kCctFilePath encoding:NSUTF8StringEncoding error:nil];
+    self.trueToneItem.state = (cct && [cct hasPrefix:@"auto"]) ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
 @end

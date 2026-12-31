@@ -129,8 +129,21 @@ void shutdownFallbackThread(void *, wait_result_t) {
     }
 }
 
+extern "C" int boot_reset_mark_bootloader(char *text, unsigned cap) __attribute__((weak_import));
+
 void registerPsciHaltRestart() {
     if (__atomic_exchange_n(&gPsciStarted, true, __ATOMIC_ACQ_REL)) return;
+    // Boot-loop guard (opt-out via auto-fastboot=0): arm PMIC SDAM fastboot cookie synchronously
+    // (permanent 36 KiB SPMI mapping in BootReset.c, <1 ms, no unmap) so ANY subsequent early-boot
+    // panic/hang/watchdog reset automatically enters fastboot. Healthy userspace (pad7-perfd)
+    // clears kern.unixnu_next_boot=0 at +15s once macOS reaches desktop.
+    unsigned guardArg = 1;
+    PE_parse_boot_argn("auto-fastboot", &guardArg, sizeof(guardArg));
+    if (guardArg && boot_reset_mark_bootloader) {
+        char guardText[96] = {};
+        int rc = boot_reset_mark_bootloader(guardText, sizeof(guardText));
+        IOLog("UKE POWER: boot-loop fastboot guard rc=%d (%s)\n", rc, guardText);
+    }
     gPsciHasOff = static_cast<int32_t>(psciSmc(kPsciFeatures, kPsciSystemOff)) >= 0;
     gPsciHasReset = static_cast<int32_t>(psciSmc(kPsciFeatures, kPsciSystemReset)) >= 0;
     gPsciHasReset2_32 = static_cast<int32_t>(psciSmc(kPsciFeatures, kPsciSystemReset2_32)) >= 0;

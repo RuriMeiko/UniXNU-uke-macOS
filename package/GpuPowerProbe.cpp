@@ -1309,8 +1309,26 @@ void publishMetal(unsigned mode) {
     accelerator->setProperty("NativeSandboxGrantProcess", "*");
     accelerator->setProperty("NativeSandboxGrantService", kOSBooleanTrue);
     gMetalStage = 4;
-    if (!accelerator->attach(IOService::getPlatform())) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}
+    IOService *attachParent = IOService::getPlatform();
+    // System Information (SPDisplaysReporter) lists the GPU that is the first child of a service named "sgx",
+    // by these two properties. Carry no device_type/IOClass override so Apple's AGX kexts never match it.
+    accelerator->setProperty("model", "Qualcomm Adreno 732");
+    accelerator->setProperty("gpu-core-count", 4u, 32);
+    unsigned sgxArg = 1;
+    PE_parse_boot_argn("sgx-node", &sgxArg, sizeof(sgxArg));
+    bool gpuNodeUp = false;
+    if (sgxArg) {
+        IOService *gpuNode = new IOService;
+        if (gpuNode && gpuNode->init()) {
+            gpuNode->setName("sgx");
+            if (gpuNode->attach(attachParent)) attachParent = gpuNode;
+        }
+        gpuNodeUp = (attachParent == gpuNode);
+        OSSafeReleaseNULL(gpuNode);   // the registry holds it
+    }
+    if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}
     accelerator->registerService();
+    if (gpuNodeUp) attachParent->registerService();
     gMetalRegistered = 1;
     gMetalStage = 5;
 }
