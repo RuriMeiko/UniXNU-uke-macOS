@@ -6,6 +6,11 @@ name: build-uke-kernel-linux
 # kernel.json, kernel.map.json, logs/) so UniXNU-Updater can consume either seamlessly.
 
 on:
+  push:
+    branches:
+      - ruri/pad7-dual
+    paths:
+      - '.github/workflows/build-kernel-linux.yml'
   workflow_dispatch:
     inputs:
       defconfig:
