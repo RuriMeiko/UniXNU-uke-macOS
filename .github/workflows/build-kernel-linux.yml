@@ -79,6 +79,28 @@ jobs:
           ref: ${{ env.UKE_CORE_REF }}
           path: UniXNU
 
+      - name: Apply Pad 7 core patches (core-pad7.patch + QcaBluetooth EL1 flags)
+        run: |
+          if [ -f UniXNU-uke/tools/pad7/patches/core-pad7.patch ]; then
+            git -C UniXNU apply --check ../UniXNU-uke/tools/pad7/patches/core-pad7.patch && \
+              git -C UniXNU apply ../UniXNU-uke/tools/pad7/patches/core-pad7.patch || \
+              echo "core-pad7.patch already applied or skipped"
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('UniXNU/scripts/build-qca-bluetooth.py')
+          if p.exists():
+              t = p.read_text()
+              if '-mgeneral-regs-only' not in t and 'BITCODE_FLAGS' not in t:
+                  pass
+              # Ensure native arm64e Mach-O (strip -flto=full bitcode) & no EL1 FP/NEON
+              if 'BITCODE_FLAGS' not in t:
+                  t = t.replace("'-mno-implicit-float'", "'-mno-implicit-float', '-mgeneral-regs-only'")
+              t = t.replace("'-flto=full'", "'-O2'")
+              p.write_text(t)
+              print('Patched build-qca-bluetooth.py')
+          PY
+
       - name: Check out xnu-linux-toolchain
         uses: actions/checkout@v4
         with:
