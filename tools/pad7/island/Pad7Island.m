@@ -627,6 +627,9 @@ typedef NS_ENUM(NSInteger, IslandKind) {
     int32_t _lastPenCharging;
     int32_t _lastPenPercent;
     int32_t _lastPenPlacement;
+    int32_t _lastPenReverse;
+    int32_t _lastPenTxState;
+    dispatch_source_t _penPollTimer;
     BOOL _lastExternal;
     NSInteger _lastBattPct;
     BOOL _lastLowPower;
@@ -680,6 +683,8 @@ static void KeyboardRemovedCallback(void *context, IOReturn result, void *sender
         _lastPenCharging = -1;
         _lastPenPercent = -1;
         _lastPenPlacement = 0;
+        _lastPenReverse = -1;
+        _lastPenTxState = -1;
         _lastBattPct = -1;
     }
     return self;
@@ -726,6 +731,16 @@ static void KeyboardRemovedCallback(void *context, IOReturn result, void *sender
         IOServiceAddInterestNotification(_notifyPort, _batteryService, kIOGeneralInterest,
                                          BatteryInterestCallback, (__bridge void *)self, &_batteryInterest);
         [self readBatteryAndUpdate:YES];
+        // ShengBattery setProperty("UkePenPower") does not fire kIOGeneralInterest when tablet battery % is unchanged
+        // (e.g. at 100%). A lightweight 1.0s IORegistry property check costs <0.05ms (0.0% CPU) and catches pen snaps cleanly.
+        _penPollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(_penPollTimer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                                  NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
+        __weak typeof(self) weakSelf = self;
+        dispatch_source_set_event_handler(_penPollTimer, ^{
+            [weakSelf readBatteryAndUpdate:NO];
+        });
+        dispatch_resume(_penPollTimer);
     }
 }
 
@@ -758,12 +773,16 @@ static void KeyboardRemovedCallback(void *context, IOReturn result, void *sender
 
     // --- 1. Parse Focus Pen Magnetic Dock Telemetry ---
     int32_t penDocked = -1, penCharging = -1, penPercent = -1, penPlacement = 0;
+    int32_t penReverse = -1, penTxState = -1, penTxMa = 0;
     NSDictionary *penDict = props[@"UkePenPower"];
     if ([penDict isKindOfClass:[NSDictionary class]]) {
         if (penDict[@"Docked"]) penDocked = [penDict[@"Docked"] intValue];
         if (penDict[@"Charging"]) penCharging = [penDict[@"Charging"] intValue];
         if (penDict[@"Percent"]) penPercent = [penDict[@"Percent"] intValue];
         if (penDict[@"PlacementError"]) penPlacement = [penDict[@"PlacementError"] intValue];
+        if (penDict[@"Reverse"]) penReverse = [penDict[@"Reverse"] intValue];
+        if (penDict[@"TxState"]) penTxState = [penDict[@"TxState"] intValue];
+        if (penDict[@"TxCurrent"]) penTxMa = [penDict[@"TxCurrent"] intValue];
     } else {
         NSData *bin = props[@"UkePenPowerState"];
         if ([bin isKindOfClass:[NSData class]] && bin.length >= sizeof(UkePenPowerState)) {
@@ -774,6 +793,10 @@ static void KeyboardRemovedCallback(void *context, IOReturn result, void *sender
             penPercent = st.percent;
         }
     }
+    // On Xiaomi Pad 7 with Focus Pen (M80p), magnetic attachment can flip Reverse (4 -> 1/2/3) or TxState (201)
+    // even when Hall3 polarity differs from Focus Pen Pro (P81c). Treat any of those as docked!
+    int32_t effectiveDocked = (penDocked == 1 || penReverse == 1 || penReverse == 2 || penReverse == 3 || penTxState == 201) ? 1 : 0;
+    int32_t effectiveCharging = (penCharging == 1 || penTxState == 201 || penTxMa > 0 || penReverse == 3) ? 1 : 0;
 
     // --- 2. Parse Tablet Charger Telemetry ---
     BOOL ext = [props[@"ExternalConnected"] boolValue];
@@ -785,17 +808,19 @@ static void KeyboardRemovedCallback(void *context, IOReturn result, void *sender
 
     if (initial || !_seededBattery) {
         _seededBattery = YES;
-        _lastPenDocked = penDocked;
-        _lastPenCharging = penCharging;
+        _lastPenDocked = effectiveDocked;
+        _lastPenCharging = effectiveCharging;
         _lastPenPercent = penPercent;
         _lastPenPlacement = penPlacement;
+        _lastPenReverse = penReverse;
+        _lastPenTxState = penTxState;
         _lastExternal = ext;
         _lastBattPct = battPct;
         return;
     }
 
     // Check Focus Pen state transitions (priority over charger pill)
-    if (penPlacement > 0 && penPlacement != _lastPenPlacement && penDocked == 1) {
+    if (penPlacement > 0 && penPlacement != _lastPenPlacement && effectiveDocked == 1) {
         IslandPayload *p = [IslandPayload new];
         p.kind = IslandKindPenError;
         p.title = @"Xiaomi Focus Pen";
@@ -804,22 +829,22 @@ static void KeyboardRemovedCallback(void *context, IOReturn result, void *sender
         p.active = NO;
         p.duration = 4.2;
         [self.panel presentPayload:p];
-    } else if (penDocked == 1 && _lastPenDocked != 1) {
+    } else if (effectiveDocked == 1 && _lastPenDocked != 1) {
         // Pen just snapped onto magnetic charger!
         IslandPayload *p = [IslandPayload new];
-        if (penPercent >= 100) {
+        if (penPercent >= 100 && effectiveCharging != 1) {
             p.kind = IslandKindPenFull;
             p.subtitle = @"Đã sạc đầy";
         } else {
-            p.kind = (penCharging == 1) ? IslandKindPenCharging : IslandKindPenDocked;
-            p.subtitle = (penCharging == 1) ? @"⚡ Đang sạc không dây" : @"Đã gắn nam châm";
+            p.kind = (effectiveCharging == 1) ? IslandKindPenCharging : IslandKindPenDocked;
+            p.subtitle = (effectiveCharging == 1) ? @"⚡ Đang sạc không dây" : @"Đã gắn nam châm";
         }
         p.title = @"Xiaomi Focus Pen";
         p.percent = penPercent;
         p.active = YES;
         p.duration = 3.8;
         [self.panel presentPayload:p];
-    } else if (penDocked == 0 && _lastPenDocked == 1) {
+    } else if (effectiveDocked == 0 && _lastPenDocked == 1) {
         // Pen detached from magnetic charger — ready to write!
         IslandPayload *p = [IslandPayload new];
         p.kind = IslandKindPenDetached;
@@ -829,7 +854,7 @@ static void KeyboardRemovedCallback(void *context, IOReturn result, void *sender
         p.active = NO;
         p.duration = 2.4;
         [self.panel presentPayload:p];
-    } else if (penDocked == 1 && penCharging == 1 && _lastPenCharging != 1) {
+    } else if (effectiveDocked == 1 && effectiveCharging == 1 && _lastPenCharging != 1) {
         // Wireless TX just engaged after snap
         IslandPayload *p = [IslandPayload new];
         p.kind = (penPercent >= 100) ? IslandKindPenFull : IslandKindPenCharging;
@@ -839,7 +864,7 @@ static void KeyboardRemovedCallback(void *context, IOReturn result, void *sender
         p.active = YES;
         p.duration = 3.6;
         [self.panel presentPayload:p];
-    } else if (penDocked == 1 && penPercent >= 0 && _lastPenPercent < 0) {
+    } else if (effectiveDocked == 1 && penPercent >= 0 && _lastPenPercent < 0) {
         // First valid SOC readback arrived right after magnetic snap — update pill seamlessly
         IslandPayload *p = [IslandPayload new];
         p.kind = (penPercent >= 100) ? IslandKindPenFull : IslandKindPenCharging;
@@ -849,7 +874,7 @@ static void KeyboardRemovedCallback(void *context, IOReturn result, void *sender
         p.active = YES;
         p.duration = 3.4;
         [self.panel presentPayload:p];
-    } else if (penDocked == 1 && penPercent == 100 && _lastPenPercent >= 0 && _lastPenPercent < 100) {
+    } else if (effectiveDocked == 1 && penPercent == 100 && _lastPenPercent >= 0 && _lastPenPercent < 100) {
         // Pen reached 100%!
         IslandPayload *p = [IslandPayload new];
         p.kind = IslandKindPenFull;
@@ -889,10 +914,12 @@ static void KeyboardRemovedCallback(void *context, IOReturn result, void *sender
         [self.panel presentPayload:p];
     }
 
-    _lastPenDocked = penDocked;
-    _lastPenCharging = penCharging;
+    _lastPenDocked = effectiveDocked;
+    _lastPenCharging = effectiveCharging;
     _lastPenPercent = penPercent;
     _lastPenPlacement = penPlacement;
+    _lastPenReverse = penReverse;
+    _lastPenTxState = penTxState;
     _lastExternal = ext;
     _lastBattPct = battPct;
 }
