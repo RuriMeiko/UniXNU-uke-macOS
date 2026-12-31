@@ -1,0 +1,47 @@
+name: Build Pad 7 macOS Tools (arm64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ruri/pad7-dual
+    paths:
+      - 'tools/screend/**'
+      - 'tools/pad7/pen/**'
+      - '.github/workflows/build-pad7-tools.yml'
+
+jobs:
+  build-pad7-tools:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build uke-screend
+        run: |
+          mkdir -p out
+          clang -arch arm64 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror \
+            tools/screend/uke-screend.c \
+            -framework IOKit -framework CoreFoundation -framework CoreGraphics \
+            -o out/uke-screend
+          codesign --force --sign - --identifier org.unixnu.uke-screend out/uke-screend
+          file out/uke-screend
+          shasum -a 256 out/uke-screend
+
+      - name: Build Pad7PenRadio.app & pad7-pen-hover
+        run: |
+          bash tools/pad7/pen/build.sh out/pen
+          file out/pen/Pad7PenRadio.app/Contents/MacOS/Pad7PenRadio
+          codesign -dv --verbose=2 out/pen/Pad7PenRadio.app 2>&1 || true
+
+      - name: Package tarball
+        run: |
+          tar -C out -czf pad7-tools-arm64.tgz uke-screend pen/Pad7PenRadio.app pen/pad7-pen-hover pen/calibration-uke.ini
+          ls -lh pad7-tools-arm64.tgz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pad7-tools-arm64
+          path: pad7-tools-arm64.tgz
+          retention-days: 7

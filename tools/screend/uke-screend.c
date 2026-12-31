@@ -118,10 +118,24 @@ static int consoleLoggedIn(void) {
     return stat("/dev/console", &st) == 0 && st.st_uid != 0;
 }
 
+static int procExists(const char *name);
+
+static int windowServerReady(void) {
+    static _Atomic int ready = 0;
+    if (atomic_load(&ready)) return 1;
+    // Wait until WindowServer + loginwindow (or a logged-in console user) are up so we never
+    // call SkyLight/CGMainDisplayID during early boot before WindowServer registers its port.
+    // Once ready, keep returning 1 even at the lock screen (OPDUnlock / loginwindow, uid 0)
+    // so displayAsleep() stays accurate and 1 power-key press always wakes the lock screen.
+    if (consoleLoggedIn() || (procExists("WindowServer") && procExists("loginwindow"))) {
+        atomic_store(&ready, 1);
+        return 1;
+    }
+    return 0;
+}
+
 static int displayAsleep(void) {
-    // Calling SkyLight/CGMainDisplayID from a root daemon before any user session is on console
-    // triggers TCCAccessRequest + "Window Server is not available" rejection stalls.
-    if (!consoleLoggedIn()) return 0;
+    if (!windowServerReady()) return 0;
     const CGDirectDisplayID id = CGMainDisplayID();
     return id != kCGNullDirectDisplay && CGDisplayIsAsleep(id) != 0;
 }
@@ -341,17 +355,18 @@ static void wakeMacDisplay(const char *reason) {
     atomic_store(&gSleepGraceUntil, 0);
     atomic_store(&gWakeGraceUntil, uptimeNs() + 5ull * NSEC_PER_SEC);
     IOPMAssertionDeclareUserActivity(CFSTR("uke-screend: power key"), kIOPMUserActiveLocal, &wakeId);
-    // Only touch SkyLight/CGEvent when a user session owns /dev/console; at loginwindow (uid 0)
-    // root calling CGEventCreate triggers TCC + WindowServer rejection stalls.
-    if (consoleLoggedIn()) {
-        CGEventRef ev = CGEventCreate(NULL);
-        if (ev) {
-            CGPoint pt = CGEventGetLocation(ev);
-            CFRelease(ev);
-            CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
-            if (move) {
-                CGEventPost(kCGHIDEventTap, move);
-                CFRelease(move);
+    // Only touch SkyLight/CGEvent once WindowServer is ready (works both logged-in and at lock screen).
+    if (windowServerReady()) {
+        if (consoleLoggedIn()) {
+            CGEventRef ev = CGEventCreate(NULL);
+            if (ev) {
+                CGPoint pt = CGEventGetLocation(ev);
+                CFRelease(ev);
+                CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+                if (move) {
+                    CGEventPost(kCGHIDEventTap, move);
+                    CFRelease(move);
+                }
             }
         }
         for (int i = 0; i < 20 && displayAsleep(); ++i) {

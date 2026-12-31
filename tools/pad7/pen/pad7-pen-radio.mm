@@ -24,6 +24,7 @@ extern "C" {
 #else
 #import "UkePenPower.h"
 #endif
+#import <AppKit/AppKit.h>
 #import <CoreBluetooth/CoreBluetooth.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -32,6 +33,7 @@ extern "C" {
 #import <os/log.h>
 #include <sys/sysctl.h>
 #include <signal.h>
+#include <unistd.h>
 
 static NSString * const kServiceFE10 = @"0000FE10-AA6C-462A-964A-7F2ED5B3E512";
 static NSString * const kCharFE11    = @"0000FE11-AA6C-462A-964A-7F2ED5B3E512";
@@ -163,7 +165,7 @@ static BOOL readDockAttached(void) {
     }
 
     NSMutableDictionary *opts = [NSMutableDictionary dictionaryWithObject:@NO forKey:CBCentralManagerOptionShowPowerAlertKey];
-    if (&CBManagerIsPrivilegedDaemonKey != NULL && CBManagerIsPrivilegedDaemonKey) {
+    if (geteuid() == 0 && &CBManagerIsPrivilegedDaemonKey != NULL && CBManagerIsPrivilegedDaemonKey) {
         opts[CBManagerIsPrivilegedDaemonKey] = @YES;
     }
     _central = [[CBCentralManager alloc] initWithDelegate:self queue:dispatch_get_main_queue() options:opts];
@@ -625,10 +627,13 @@ int main(int argc, const char *argv[]) {
     (void)argc; (void)argv;
     setvbuf(stderr, NULL, _IOLBF, 0);
     @autoreleasepool {
-        fprintf(stderr, "[pad7-pen-radio] starting Xiaomi Focus Pen (M80p/P81c) BLE daemon...\n");
+        fprintf(stderr, "[pad7-pen-radio] starting Xiaomi Focus Pen (M80p/P81c) BLE agent (uid=%u)...\n",
+                (unsigned)geteuid());
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         Pad7PenRadio *radio = [[Pad7PenRadio alloc] init];
         (void)radio;
-        [[NSRunLoop mainRunLoop] run];
+        [NSApp run];
     }
     return 0;
 }

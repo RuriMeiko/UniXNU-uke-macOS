@@ -6,7 +6,7 @@
 	<string>org.unixnu.pad7-pen-radio</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/local/libexec/pad7-pen-radio</string>
+		<string>/Applications/Pad7PenRadio.app/Contents/MacOS/Pad7PenRadio</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -16,9 +16,11 @@
 	<integer>3</integer>
 	<key>ProcessType</key>
 	<string>Interactive</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
 	<key>StandardOutPath</key>
-	<string>/var/log/pad7-pen-radio.log</string>
+	<string>/tmp/pad7-pen-radio.log</string>
 	<key>StandardErrorPath</key>
-	<string>/var/log/pad7-pen-radio.log</string>
+	<string>/tmp/pad7-pen-radio.log</string>
 </dict>
 </plist>
