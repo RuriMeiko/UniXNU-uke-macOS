@@ -42,6 +42,9 @@ static const unsigned char descriptor[]={
     0x75,0x08,0x95,0x01,0x81,0x03,
     0x19,0x00,0x29,0x65,0x15,0x00,0x25,0x65,
     0x75,0x08,0x95,0x06,0x81,0x00,
+    // Feature Report ID 7: 8-byte virtual keyboard inject [mods, reserved, k0..k5] -> emits Boot Keyboard Report 1.
+    0x85,0x07,0x06,0x00,0xff,0x09,0x01,0x15,0x00,0x26,0xff,0x00,
+    0x75,0x08,0x95,0x08,0xb1,0x02,
     0x85,0x02,0x05,0x0c,0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x04,0x81,0x02,
     0x75,0x04,0x95,0x01,0x81,0x03,0xc0
@@ -474,6 +477,16 @@ class NativeHidInput : public IOHIDDevice {
         }
         it->release();return found;
     }
+    static IOReturn kbdAction(OSObject *owner,void *arg0,void *,void *,void *) {
+        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);
+        if(!self || !arg0)return kIOReturnBadArgument;
+        if(!self->hasEventDriverCached())return kIOReturnNotReady;
+        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(arg0,9,kIODirectionNone);
+        IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
+        OSSafeReleaseNULL(buffer);
+        native_hid_input_observed(7,result);
+        return result;
+    }
     static void tick(OSObject *owner,IOTimerEventSource *source) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
         native_hid_live_checkpoint(self);
@@ -501,6 +514,30 @@ class NativeHidInput : public IOHIDDevice {
 public:
     void setTouchOnly() {touchOnly=true;}
     void setButtonsOnly() {buttonsOnly=true;}
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+    IOReturn setReport(IOMemoryDescriptor *report,IOHIDReportType type,IOOptionBits options) override {
+        if(!touchOnly && !buttonsOnly) {
+            if(type==kIOHIDReportTypeOutput)return kIOReturnSuccess;
+            if(type==kIOHIDReportTypeFeature && report && (options&0xffu)==7u) {
+                unsigned char raw[9]={};
+                const IOByteCount len=report->getLength();
+                const unsigned char *payload=nullptr;
+                if(len==9) {
+                    if(report->readBytes(0,raw,9)!=9 || raw[0]!=7u)return kIOReturnBadArgument;
+                    payload=raw+1;
+                } else if(len==8) {
+                    if(report->readBytes(0,raw,8)!=8)return kIOReturnBadArgument;
+                    payload=raw;
+                } else {
+                    return kIOReturnBadArgument;
+                }
+                unsigned char kbd[9]={1u,payload[0],0u,payload[2],payload[3],payload[4],payload[5],payload[6],payload[7]};
+                return inputLoop?inputLoop->runAction(&NativeHidInput::kbdAction,this,kbd):kIOReturnNotReady;
+            }
+        }
+        return IOHIDDevice::setReport(report,type,options);
+    }
+#endif
     IOReturn setProperties(OSObject *properties) override {
         if(OSDictionary *dict=OSDynamicCast(OSDictionary,properties)) {
             if(OSNumber *rotNum=OSDynamicCast(OSNumber,dict->getObject("uke-touch-rotation"))) {
