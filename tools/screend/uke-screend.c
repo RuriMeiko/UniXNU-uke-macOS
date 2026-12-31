@@ -170,11 +170,13 @@ static void lockAndSleep(uint32_t myGen) {
             }
         }
     }
-    // Wait 2.0s before calling pmset displaysleepnow: quick off->on checks wake in 0.6ms with zero
-    // WindowServer display-sleep blanking; longer screen-off puts CGDisplay/GPU cleanly to sleep.
-    for (int i = 0; i < 80; ++i) {
+    // Keep CGDisplay awake for 300s (5 min) while backlight & touch are OFF:
+    // the static OPDUnlock lockscreen stays rendered in VRAM (0% GPU/CPU busy, 0 mW backlight),
+    // so waking within 5 minutes is instant (~0.6ms) with ZERO black-screen WindowServer delay.
+    // After 5 minutes unattended, put CGDisplay cleanly to sleep for deep overnight battery savings.
+    for (int i = 0; i < 3000; ++i) {
         if (atomic_load(&gOffGen) != myGen || !getScreenOff()) return;
-        usleep(25000);
+        usleep(100000);
     }
     atomic_store(&gSleepGraceUntil, uptimeNs() + 4ull * NSEC_PER_SEC);
     char *argv[] = {"/usr/bin/pmset", "displaysleepnow", NULL};
@@ -367,8 +369,8 @@ static void *watch(void *unused) {
                     atomic_store(&gPowerKeyOff, 1);
                     say("off", "power key");
                     const uint32_t myGen = atomic_fetch_add(&gOffGen, 1u) + 1u;
-                    // Run lockAndSleep asynchronously so watch() stays IMMEDIATELY responsive to power-on!
-                    dispatch_async(gQueue, ^{ lockAndSleep(myGen); });
+                    // Run lockAndSleep asynchronously off gQueue so both watch() and follow() stay responsive!
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ lockAndSleep(myGen); });
                 } else {
                     // Display was already asleep while screen_off had lagged at 0:
                     // the user pressed power to WAKE a dark screen, not keep it dark.
