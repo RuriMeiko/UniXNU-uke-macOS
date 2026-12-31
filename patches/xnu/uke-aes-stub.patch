@@ -28,15 +28,17 @@ diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
  	result = NULL;
  	cancelArgs.ref = &result;
  	cancelArgs.canceled = false;
-@@ -6864,6 +6877,7 @@
+@@ -6864,6 +6877,9 @@
  static uint64_t gFilesetWaitCapNS;
  static bool     gFilesetWaitLog;
  static bool     gFilesetWaitProbed;
++static bool     gUkeAesStubProbed;
++static bool     gUkeAesStubEnabled;
 +static bool     gUkeAesStubTried;
  
  static void
  fileset_wait_probe_read_boot_args(void)
-@@ -6881,6 +6895,52 @@
+@@ -6881,6 +6897,52 @@
  	gFilesetWaitProbed = true;
  }
  
@@ -89,31 +91,30 @@ diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
  static uint64_t
  fileset_wait_probe(OSDictionary * matching, uint64_t timeout)
  {
-@@ -6888,12 +6948,23 @@
+@@ -6888,12 +6950,24 @@
  
  	fileset_wait_probe_read_boot_args();
  
 -	if (gFilesetWaitLog) {
--		wanted = OSDynamicCast(OSString,
--		    matching ? matching->getObject(kIOProviderClassKey) : NULL);
++	if (!gUkeAesStubProbed) {
++		uint32_t stub = 0;
++		PE_parse_boot_argn("uke-aes-stub", &stub, sizeof(stub));
++		gUkeAesStubEnabled = (stub != 0);
++		gUkeAesStubProbed = true;
++	}
++	if (gFilesetWaitLog || (gUkeAesStubEnabled && !gUkeAesStubTried)) {
+ 		wanted = OSDynamicCast(OSString,
+ 		    matching ? matching->getObject(kIOProviderClassKey) : NULL);
 -		IOLog("fileset-wait: %s timeout %llu%s\n",
 -		    wanted ? wanted->getCStringNoCopy() : "?",
 -		    timeout, timeout == UINT64_MAX ? " (infinite)" : "");
-+	wanted = OSDynamicCast(OSString,
-+	    matching ? matching->getObject(kIOProviderClassKey) : NULL);
-+	kprintf("fileset-wait: %s timeout %llu%s\n",
-+	    wanted ? wanted->getCStringNoCopy() : "?",
-+	    timeout, timeout == UINT64_MAX ? " (infinite)" : "");
-+	(void)gFilesetWaitLog;
-+	{
-+		uint32_t stub = 0;
-+
-+		if (PE_parse_boot_argn("uke-aes-stub", &stub, sizeof(stub)) && (stub != 0) &&
-+		    (wanted == NULL)) {
-+			wanted = OSDynamicCast(OSString,
-+			    matching ? matching->getObject(kIOProviderClassKey) : NULL);
++		if (gFilesetWaitLog) {
++			kprintf("fileset-wait: %s timeout %llu%s\n",
++			    wanted ? wanted->getCStringNoCopy() : "?",
++			    timeout, timeout == UINT64_MAX ? " (infinite)" : "");
 +		}
-+		if ((stub != 0) && (wanted != NULL) && wanted->isEqualTo("IOAESAccelerator")) {
++		if (gUkeAesStubEnabled && !gUkeAesStubTried &&
++		    (wanted != NULL) && wanted->isEqualTo("IOAESAccelerator")) {
 +			fileset_wait_publish_aes_stub("IOAESAccelerator");
 +		}
  	}

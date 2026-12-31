@@ -2225,8 +2225,8 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
 
 // Pipelined store reads and zero-copy descriptor transfers (tunable via kern.unixnu_ufs_pipe, _chunk_kb, _desc).
 static constexpr unsigned kMaxPipeSlots = 8;
-static volatile uint32_t gUfsPipeDepth = 4;      // max commands in flight per request (1..kMaxPipeSlots)
-static volatile uint32_t gUfsChunkBlocks = 64;   // 256 KiB per command (16..256 blocks = 64 KiB..1 MiB)
+static volatile uint32_t gUfsPipeDepth = 8;      // full 8-queue MCQ concurrency (1..kMaxPipeSlots)
+static volatile uint32_t gUfsChunkBlocks = 128;  // 512 KiB per command (16..256 blocks = 64 KiB..1 MiB)
 static volatile uint32_t gUfsDescEnable = 1;     // 1: DMA straight to/from caller IOMemoryDescriptor when coherent
 static volatile uint64_t gDescReadOps = 0, gDescWriteOps = 0, gDescBlocks = 0, gDescBatches = 0, gDescFallbacks = 0,
                          gReadvOps = 0, gReadvRuns = 0;

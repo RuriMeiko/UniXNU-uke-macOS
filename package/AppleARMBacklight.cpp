@@ -54,6 +54,8 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern "C" bool uke_screen_is_off(void) __attribute__((weak_import));
 extern "C" int uke_screen_set_off(bool off) __attribute__((weak_import));
+extern "C" void uke_cpufreq_wake_boost(uint32_t ms) __attribute__((weak_import));
+extern "C" void uke_gpu_wake_boost(uint32_t ms) __attribute__((weak_import));
 
 namespace {
 constexpr uint64_t kGcc = 0x100000, kSeA = 0xa80000, kSeB = 0x890000;
@@ -1043,6 +1045,8 @@ extern "C" void uke_backlight_power_blank(void) {
 extern "C" void uke_backlight_power_unblank(void) {
     auto *owner = __atomic_load_n(&gWcdBusOwner, __ATOMIC_ACQUIRE);
     if (!owner || __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) return;
+    if (uke_cpufreq_wake_boost) uke_cpufreq_wake_boost(700);
+    if (uke_gpu_wake_boost) uke_gpu_wake_boost(700);
     const bool wasAsleep = __atomic_exchange_n(&gSystemAsleep, false, __ATOMIC_ACQ_REL);
     if (wasAsleep) {
         __atomic_store_n(&gWakeFlips, native_legacy_swapstat ? native_legacy_swapstat[9] : 0, __ATOMIC_RELAXED);

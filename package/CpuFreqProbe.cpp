@@ -23,6 +23,17 @@
 #include "QcomRpmh.h"
 
 extern "C" {
+volatile uint64_t native_cpufreq_wake_boost_until = 0;
+void uke_cpufreq_wake_boost(uint32_t ms) {
+    if (!ms) return;
+    if (ms > 3000u) ms = 3000u;
+    uint64_t delta = 0;
+    nanoseconds_to_absolutetime((uint64_t)ms * 1000000ull, &delta);
+    const uint64_t target = mach_absolute_time() + delta;
+    uint64_t cur = __atomic_load_n(&native_cpufreq_wake_boost_until, __ATOMIC_RELAXED);
+    while (target > cur && !__atomic_compare_exchange_n(&native_cpufreq_wake_boost_until, &cur, target,
+                                                        false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+}
 char native_cpufreq_row[120];
 volatile uint32_t native_cpufreq_stage;
 // Mode 4, per domain over the last 10 s: level changes, mean MHz, mean busy % of the busiest CPU
@@ -749,7 +760,9 @@ void governorThread(void *, wait_result_t) {
         const unsigned capPctRaw = tune(4, 100);
         const unsigned capPct = capPctRaw < 40u ? 40u : capPctRaw;
         const bool eco = tune(5, 1) != 0;
-        const bool boost = t < boostEnd;
+        const uint64_t wakeBoostUntil = __atomic_load_n(&native_cpufreq_wake_boost_until, __ATOMIC_ACQUIRE);
+        const bool wakeBoost = (t < wakeBoostUntil);
+        const bool boost = (t < boostEnd) || wakeBoost;
         const bool userActive = boost || (boostEnd && t < boostEnd + userGraceAbs);
         uint64_t busy[3] = {};   // per mille of the busiest CPU
         uint32_t cpuBusy[kCpus] = {};
@@ -846,8 +859,13 @@ void governorThread(void *, wait_result_t) {
                 } else if (!eco && quietNs[d] < 192000000ull && (userActive || busy[d] >= 250))
                     while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;
             } else {
-                if (!eco && boost) {
-                    // Lift A520 E-cores during touch/app-launch bursts so XPC/launchd helpers do not stall UI launch.
+                const uint64_t fastClusterBusy = busy[2] > busy[1] ? busy[2] : busy[1];
+                if (!eco && (wakeBoost || fastClusterBusy >= 700)) {
+                    // During wake or heavy multi-app/TAL bursts on A720/X4, run A520 E-cores at full clock so
+                    // XPC/launchd/cfprefsd helpers routed to E-cores (UKE_PLACE_LOW) never stall foreground apps.
+                    want = nonTurboMax;
+                } else if (!eco && (boost || fastClusterBusy >= 450)) {
+                    // Lift A520 E-cores (>=75%) during touch/app-launch bursts to prevent XPC priority inversion.
                     while (want + 1 < l.count && (uint64_t)l.khz[want] * 4 < (uint64_t)l.khz[nonTurboMax] * 3) ++want;
                 } else if (!eco && gEFloorKHz && !(gBrightSave && brightQuiet) && l.khz[nonTurboMax] >= 1500000) {
                     // Keep E cluster above floor when active; release on bright-screen quiet idle (Wave B1).

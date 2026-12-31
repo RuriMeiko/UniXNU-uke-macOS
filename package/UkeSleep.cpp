@@ -21,6 +21,8 @@ extern "C" void uke_gunyah_wdt_sleep_tick(void);
 extern "C" void uke_sleep_backlight(unsigned message);
 extern "C" void uke_backlight_power_blank(void) __attribute__((weak_import));
 extern "C" void uke_backlight_power_unblank(void) __attribute__((weak_import));
+extern "C" void uke_cpufreq_wake_boost(uint32_t ms) __attribute__((weak_import));
+extern "C" void uke_gpu_wake_boost(uint32_t ms) __attribute__((weak_import));
 extern "C" void uke_backlight_lid(bool closed) __attribute__((weak_import));
 extern "C" void uke_sleep_keyboard(unsigned message) __attribute__((weak_import));
 extern "C" bool uke_keyboard_lid_closed(void) __attribute__((weak_import));
@@ -254,7 +256,11 @@ IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_
                 root->claimSystemWakeEvent(root, kIOPMWakeEventSource, "Uke cover opened");
             }
         }
-        if (__atomic_load_n(&gPowerWake, __ATOMIC_ACQUIRE) || __atomic_load_n(&gLidWake, __ATOMIC_ACQUIRE)) setScreenOff(false);
+        if (__atomic_load_n(&gPowerWake, __ATOMIC_ACQUIRE) || __atomic_load_n(&gLidWake, __ATOMIC_ACQUIRE)) {
+            if (uke_cpufreq_wake_boost) uke_cpufreq_wake_boost(700);
+            if (uke_gpu_wake_boost) uke_gpu_wake_boost(700);
+            setScreenOff(false);
+        }
         // A timed wake with the screen off stays dark; the saved brightness waits for the power key.
         if (!screenOff()) uke_sleep_backlight(message);
         break;
@@ -338,8 +344,10 @@ extern "C" int uke_screen_set_off(bool off) {
     if (!setScreenOff(off)) return 0;
     if (off) {
         if (uke_backlight_power_blank) uke_backlight_power_blank();
-    } else if (uke_backlight_power_unblank) {
-        uke_backlight_power_unblank();
+    } else {
+        if (uke_cpufreq_wake_boost) uke_cpufreq_wake_boost(700);
+        if (uke_gpu_wake_boost) uke_gpu_wake_boost(700);
+        if (uke_backlight_power_unblank) uke_backlight_power_unblank();
     }
     return 0;
 }
@@ -363,6 +371,8 @@ extern "C" int uke_screen_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *now)
 }
 
 extern "C" void uke_sleep_cancel_power_button(void) {
+    if (uke_cpufreq_wake_boost) uke_cpufreq_wake_boost(700);
+    if (uke_gpu_wake_boost) uke_gpu_wake_boost(700);
     if (screenOff() && !__atomic_load_n(&gSleepActive, __ATOMIC_ACQUIRE)) {
         setScreenOff(false);
         if (uke_backlight_power_unblank) uke_backlight_power_unblank();

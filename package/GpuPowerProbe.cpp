@@ -131,6 +131,7 @@ static volatile uint32_t gDcvsTopLevel = 9;
 static volatile uint32_t gDcvsActiveFloor = 6;
 static volatile uint64_t gDcvsDisplayWaitHint = 0;
 static volatile uint64_t gDcvsClientSubmitHint = 0;
+static volatile uint64_t gDcvsWakeBoostUntil = 0;
 static volatile uint32_t gDcvsEarlyWakes = 0;
 
 static inline void dcvsWakeNow(void) {
@@ -138,6 +139,18 @@ static inline void dcvsWakeNow(void) {
         __atomic_fetch_add(&gDcvsEarlyWakes, 1u, __ATOMIC_RELAXED);
         thread_wakeup((event_t)&gDcvsWakeEvent);
     }
+}
+
+extern "C" void uke_gpu_wake_boost(uint32_t ms) {
+    if (!ms) return;
+    if (ms > 3000u) ms = 3000u;
+    uint64_t delta = 0;
+    nanoseconds_to_absolutetime((uint64_t)ms * 1000000ull, &delta);
+    const uint64_t target = mach_absolute_time() + delta;
+    uint64_t cur = __atomic_load_n(&gDcvsWakeBoostUntil, __ATOMIC_RELAXED);
+    while (target > cur && !__atomic_compare_exchange_n(&gDcvsWakeBoostUntil, &cur, target,
+                                                        false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    dcvsWakeNow();
 }
 
 extern "C" void sheng_sched_note_gpu_client_thread(void) {
@@ -1877,9 +1890,10 @@ void gpuDcvsThread(void *, wait_result_t) {
             touchEnd = t + (gpuEco ? (boostAbs / 4) : boostAbs);
         }
         const bool touchRecent = (t < touchEnd);
+        const bool wakeBoost = (t < __atomic_load_n(&gDcvsWakeBoostUntil, __ATOMIC_ACQUIRE));
         const bool clientRecent = clientAgeNs <= 80000000ull;
         const bool lightActive = sumBusy * 100 >= sumNs * 8 || (clientRecent && touchRecent);
-        const bool displayBound = (sumBusy * 100 >= sumNs * 20 || (clientRecent && touchRecent)) && dispAgeNs <= 180000000ull;
+        const bool displayBound = (sumBusy * 100 >= sumNs * 18 || (clientRecent && touchRecent)) && dispAgeNs <= 180000000ull;
         const unsigned ecoTop = gpuEco ? (activeFloorCfg > floor ? activeFloorCfg : floor) : kGpuTop;
         const unsigned activeFloor = gpuEco ? floor : activeFloorCfg;
         const uint64_t effIdleNs = gpuEco ? 200000000ull : idleNs;
@@ -1891,12 +1905,12 @@ void gpuDcvsThread(void *, wait_result_t) {
             want = ecoTop; reason = 1;
         } else if (gpuLevelFor(need * 11 / 10) > cur) {
             want = gpuLevelFor(need * 11 / 10); reason = 2;
-        } else if (lightActive || spanActive) {
+        } else if (lightActive || (spanActive && sumBusy * 100 >= sumNs * 4)) {
             const unsigned minActive = lightActive ? activeFloor : floor;
             if (cur < minActive) {
                 want = minActive; reason = 2;
             } else if (cur > minActive && peak * 10 <= (uint64_t)kGpuMHz[cur - 1] * 8) {
-                if (++down >= (gpuEco ? 3u : 6u) + hold) {want = cur - 1; reason = 3;}
+                if (++down >= (gpuEco ? 3u : 5u) + hold) {want = cur - 1; reason = 3;}
             } else {
                 down = 0;
             }
@@ -1904,14 +1918,15 @@ void gpuDcvsThread(void *, wait_result_t) {
             uint64_t quiet = 0;
             absolutetime_to_nanoseconds(t - idleSince, &quiet);
             if (quiet >= effIdleNs) {want = floor; reason = 4; rested = true;}
+            else if (cur > floor && ++down >= 3u) {want = cur - 1; reason = 3;}
         }
-        if (active || lightActive) idleSince = t;
+        if ((active && sumBusy * 100 >= sumNs * 4) || lightActive || wakeBoost) idleSince = t;
         if (rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
         if (rested) idle = true;
-        if ((active || (clientRecent && touchRecent)) && idle) {
+        if ((active || (clientRecent && touchRecent) || wakeBoost) && idle) {
             idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
         }
-        if (touchRecent) {want = ecoTop; reason = 5;}
+        if (touchRecent || wakeBoost) {want = ecoTop; reason = 5;}
         else if (t < wakeEnd) {
             const unsigned wake = activeFloor > floor ? activeFloor : (gpuEco ? floor : gpuLevelFor(684));
             if (want < wake) {want = wake; reason = 6;}

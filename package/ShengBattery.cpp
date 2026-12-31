@@ -585,8 +585,10 @@ class ShengBattery : public IOPMPowerSource {
         publishPenPower();
         constexpr uint64_t required = (UINT64_C(1) << BmStatus) | (UINT64_C(1) << BmPresent) | (UINT64_C(1) << BmCapacity) |
             (UINT64_C(1) << BmVoltage) | (UINT64_C(1) << BmCurrent) | (UINT64_C(1) << BmTemperature) | (UINT64_C(1) << BmUsbOnline);
-        printf("UKE BATTERY: refresh=%u valid=%016llx required=%016llx responses=%u errors=%u timeouts=%u\n",
-               bm.cycles_done, (unsigned long long)bm.valid, (unsigned long long)required, bm.responses, bm.errors, bm.timeouts);
+        if (bm.cycles_done <= 3 || bm.errors || bm.timeouts || bm.poisoned) {
+            printf("UKE BATTERY: refresh=%u valid=%016llx required=%016llx responses=%u errors=%u timeouts=%u\n",
+                   bm.cycles_done, (unsigned long long)bm.valid, (unsigned long long)required, bm.responses, bm.errors, bm.timeouts);
+        }
         if (bm.poisoned || (bm.valid & required) != required) {
             stale(true);
             if (!bm.poisoned) refresh->setTimeoutMS(kRetryMs);

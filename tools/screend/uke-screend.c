@@ -113,7 +113,15 @@ static int getScreenOff(void) {
     return sysctlbyname("kern.unixnu_screen_off", &off, &len, NULL, 0) == 0 ? off : 0;
 }
 
+static int consoleLoggedIn(void) {
+    struct stat st;
+    return stat("/dev/console", &st) == 0 && st.st_uid != 0;
+}
+
 static int displayAsleep(void) {
+    // Calling SkyLight/CGMainDisplayID from a root daemon before any user session is on console
+    // triggers TCCAccessRequest + "Window Server is not available" rejection stalls.
+    if (!consoleLoggedIn()) return 0;
     const CGDirectDisplayID id = CGMainDisplayID();
     return id != kCGNullDirectDisplay && CGDisplayIsAsleep(id) != 0;
 }
@@ -139,6 +147,8 @@ static int procExists(const char *name) {
     return 0;
 }
 
+static int onBattery(void);
+
 static char gSelf[PROC_PIDPATHINFO_MAXSIZE];
 static void lockAndSleep(uint32_t myGen) {
     // Hold off follow() while locking & sleeping display.
@@ -151,10 +161,11 @@ static void lockAndSleep(uint32_t myGen) {
     const int useOpd = hasOpdUnlock();
     struct stat st;
     if (stat("/dev/console", &st) == 0 && st.st_uid != 0) {   // 0: nobody is logged in (already at loginwindow)
-        char uid[16], user[20];
+        char uid[16], gid[16];
         snprintf(uid, sizeof uid, "%u", st.st_uid);
-        snprintf(user, sizeof user, "#%u", st.st_uid);
-        char *argv[] = {"/bin/launchctl", "asuser", uid, "/usr/bin/sudo", "-u", user, gSelf, useOpd ? "-O" : "-L", NULL};
+        snprintf(gid, sizeof gid, "%u", st.st_gid);
+        // Drop privilege directly inside uke-screend (0.05 ms, zero sudo/PAM/opendirectoryd overhead).
+        char *argv[] = {"/bin/launchctl", "asuser", uid, gSelf, useOpd ? "-O" : "-L", uid, gid, NULL};
         if (run(argv) != 0) say("the session would not lock", "");
         if (useOpd) {
             int sawHelper = 0;
@@ -170,11 +181,11 @@ static void lockAndSleep(uint32_t myGen) {
             }
         }
     }
-    // Keep CGDisplay awake for 300s (5 min) while backlight & touch are OFF:
-    // the static OPDUnlock lockscreen stays rendered in VRAM (0% GPU/CPU busy, 0 mW backlight),
-    // so waking within 5 minutes is instant (~0.6ms) with ZERO black-screen WindowServer delay.
-    // After 5 minutes unattended, put CGDisplay cleanly to sleep for deep overnight battery savings.
-    for (int i = 0; i < 3000; ++i) {
+    // Keep CGDisplay warm while hardware backlight (0 mW) & touch SPI (0% CPU) are OFF:
+    // waking within 15 min on battery / 30 min on AC is sub-millisecond (~0.6ms) with ZERO
+    // WindowServer CGSDisplayWillReconfigure stutter. After that, sleep CGDisplay cleanly.
+    const int warmTicks = onBattery() ? 9000 : 18000;   // 15 min battery, 30 min AC (100ms/tick)
+    for (int i = 0; i < warmTicks; ++i) {
         if (atomic_load(&gOffGen) != myGen || !getScreenOff()) return;
         usleep(100000);
     }
@@ -330,24 +341,26 @@ static void wakeMacDisplay(const char *reason) {
     atomic_store(&gSleepGraceUntil, 0);
     atomic_store(&gWakeGraceUntil, uptimeNs() + 5ull * NSEC_PER_SEC);
     IOPMAssertionDeclareUserActivity(CFSTR("uke-screend: power key"), kIOPMUserActiveLocal, &wakeId);
-    // Nudge WindowServer's HID event stream immediately so display-wake does not wait for powerd's timer.
-    CGEventRef ev = CGEventCreate(NULL);
-    if (ev) {
-        CGPoint pt = CGEventGetLocation(ev);
-        CFRelease(ev);
-        CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
-        if (move) {
-            CGEventPost(kCGHIDEventTap, move);
-            CFRelease(move);
+    // Only touch SkyLight/CGEvent when a user session owns /dev/console; at loginwindow (uid 0)
+    // root calling CGEventCreate triggers TCC + WindowServer rejection stalls.
+    if (consoleLoggedIn()) {
+        CGEventRef ev = CGEventCreate(NULL);
+        if (ev) {
+            CGPoint pt = CGEventGetLocation(ev);
+            CFRelease(ev);
+            CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+            if (move) {
+                CGEventPost(kCGHIDEventTap, move);
+                CFRelease(move);
+            }
+        }
+        for (int i = 0; i < 20 && displayAsleep(); ++i) {
+            usleep(10000);
+            if (getScreenOff()) break;
+            IOPMAssertionDeclareUserActivity(CFSTR("uke-screend: power key"), kIOPMUserActiveLocal, &wakeId);
         }
     }
     say("on", reason);
-    // Fast 15ms retry if powerd/WindowServer is still transitioning out of display sleep.
-    for (int i = 0; i < 40 && displayAsleep(); ++i) {
-        usleep(15000);
-        if (getScreenOff()) break;
-        IOPMAssertionDeclareUserActivity(CFSTR("uke-screend: power key"), kIOPMUserActiveLocal, &wakeId);
-    }
     atomic_store(&gLastDisplayAsleep, displayAsleep());
 }
 
@@ -404,8 +417,14 @@ static void *watch(void *unused) {
 
 int main(int argc, char **argv) {
     int c;
-    if (argc == 2 && strcmp(argv[1], "-L") == 0) return lockHere();
-    if (argc == 2 && strcmp(argv[1], "-O") == 0) return switchToLoginWindow();
+    if ((argc == 2 || argc == 4) && (strcmp(argv[1], "-L") == 0 || strcmp(argv[1], "-O") == 0)) {
+        if (argc == 4) {
+            const gid_t g = (gid_t)strtoul(argv[3], NULL, 10);
+            const uid_t u = (uid_t)strtoul(argv[2], NULL, 10);
+            if (setgid(g) != 0 || setuid(u) != 0) return 1;
+        }
+        return strcmp(argv[1], "-O") == 0 ? switchToLoginWindow() : lockHere();
+    }
     if (proc_pidpath(getpid(), gSelf, sizeof gSelf) <= 0) return 1;
     while ((c = getopt(argc, argv, "d:m:w:n")) != -1) {
         if (c == 'd') gDeep = (uint32_t)atoi(optarg);
