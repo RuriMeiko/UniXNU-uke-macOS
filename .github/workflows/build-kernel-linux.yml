@@ -339,6 +339,13 @@ jobs:
           OUT=$(cd UniXNU && ./unixnu status --json -D ../UniXNU-uke | python3 -c 'import json,sys;print(json.load(sys.stdin)["output"])')
           echo "UKE_OUT_DIR=$OUT" >> "$GITHUB_ENV"
           TREE="$OUT/tree"
+          # Apply Pad 7 driver patches (GeniSpi DMA IRQ + RamBlock 4M zero-copy) into staged tree
+          if [ -d "$TREE/drivers/QcomGeniSpi" ] && [ -f UniXNU-uke/tools/pad7/patches/genispi-dma-irq.patch ]; then
+            patch -d "$TREE/drivers/QcomGeniSpi" -p1 --forward < UniXNU-uke/tools/pad7/patches/genispi-dma-irq.patch || true
+          fi
+          if [ -d "$TREE/drivers/NativeRamBlock" ] && [ -f UniXNU-uke/tools/pad7/patches/ramblock-zerocopy-4m.patch ]; then
+            patch -d "$TREE/drivers/NativeRamBlock" -p1 --forward < UniXNU-uke/tools/pad7/patches/ramblock-zerocopy-4m.patch || true
+          fi
           FAKEROOT="$TREE/.cache/fakeroot"
           export UNIXNU_SDKROOT="$FAKEROOT"
           export UNIXNU_SDK_VERSION="27.0"
