@@ -953,13 +953,13 @@ void governorThread(void *, wait_result_t) {
             uint32_t wantMask = 0xffu;
             if (parkEnabled && armReady && &sched_perfcontrol_update_recommended_cores) {
                 if (panelOff) {
-                    const bool busyDark = framing || boost || busy[2] >= 200 || busy[1] >= 250 || busy[0] >= 500;
+                    const bool busyDark = framing || boost || busy[2] >= 450 || busy[1] >= 500 || busy[0] >= 750;
                     if (busyDark) {
                         parkQuietNs = 0;
                         wantMask = eco ? 0x7fu : 0xffu;
                     } else {
                         parkQuietNs += ns;
-                        const uint64_t darkDelay = eco ? 400000000ull : 1000000000ull;
+                        const uint64_t darkDelay = 2000000000ull;
                         wantMask = (parkQuietNs >= darkDelay) ? 0x07u : curRecMask;
                     }
                 } else if (eco) {

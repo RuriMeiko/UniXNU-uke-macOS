@@ -14,6 +14,7 @@ extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidI
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_buttons_allocate(void);
+extern "C" IOService *native_hid_stylus_allocate(void);
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage,native_hid_resource_found;
@@ -197,6 +198,12 @@ void native_hid_input_probe(void) {
                         IOService *btns=native_hid_buttons_allocate();
                         bool btnsStarted=btns && btns->metaCast("IOHIDDevice") && btns->init() && btns->attach(resource) && btns->start(resource);
                         if(!btnsStarted && btns){btns->detach(resource);OSSafeReleaseNULL(btns);}
+                    }
+                    if(started) {
+                        // Dedicated macOS Digitizer/Pen HID device (UsagePage 0x0D, Usage 0x02/0x20, Report ID 8) for Xiaomi Focus Pen.
+                        IOService *stylus=native_hid_stylus_allocate();
+                        bool stylusStarted=stylus && stylus->metaCast("IOHIDDevice") && stylus->init() && stylus->attach(resource) && stylus->start(resource);
+                        if(!stylusStarted && stylus){stylus->detach(resource);OSSafeReleaseNULL(stylus);}
                     }
                     // The offline devices live for this bounded boot. Its
                     // service attachment and timer remain genuine live objects.

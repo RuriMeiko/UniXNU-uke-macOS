@@ -1,14 +1,33 @@
 Strip DEVELOPMENT sanitizer and debug-tracking overhead from macOS 27.3 BCM2837
 so the kernel executes with RELEASE-parity hotpaths while keeping DEVELOPMENT
 boot-argument parsing and prelink compatibility:
+- Drop mach_assert and proc_ref_debug from KERNEL_DEV (KERNEL_RELEASE parity).
+- Drop config_vnguard from BSD_DEV (BSD_RELEASE parity).
 - Drop iokitstats/iotracking from IOKIT_DEV and LIBKERN_DEV (IOKIT_RELEASE/LIBKERN_RELEASE parity).
-- Drop lock_stats/config_iotrace/config_memory_microstackshot from PERF_DBG_DEV (keep zleaks for DEVELOPMENT z_btlog ABI; inactive unless -zl).
+- Drop lock_stats/sched_hygiene_debug/config_debug_syscall_rejection/config_iotrace/config_memory_microstackshot from PERF_DBG_DEV (keep zleaks for DEVELOPMENT z_btlog ABI; inactive unless -zl).
 - Enable config_skip_precise_user_kernel_time and drop importance_trace in MACH_DEV (MACH_RELEASE parity).
-- Drop ubsan_minimal from VM_DEV (paired with UBSAN_MINIMAL_RUNTIME=DEBUG in build-xnu-4k-baseline.sh).
+- Drop ubsan_minimal from VM_DEV (paired with UBSAN_MINIMAL_RUNTIME=0 in build-xnu-4k-baseline.sh).
 diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
-index d8efa0e..2503e85 100644
+index d8efa0e..7c1a9f2 100644
 --- a/config/MASTER.arm64.bcm2837
 +++ b/config/MASTER.arm64.bcm2837
+@@ -19,14 +19,14 @@
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl nos_arm_asm nos_arm_pmap ]
+ #  KERNEL_BASE =    [ arm64 xsmall msgb_small config_embedded config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
++#  KERNEL_DEV =     [ KERNEL_BASE development config_xnupost config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+ #  BSD_EXTRAS_BASE = [ ]
+ #  BSD_EXTRAS_DEV = [ config_coredump config_ucoredump ]
+ #  BSD_EXTRAS_DEBUG = [ config_coredump config_ucoredump ]
+ #  BSD_BASE =       [ mach_bsd sysv_sem sysv_msg sysv_shm psynch config_proc_uuid_policy config_personas config_imageboot config_imageboot_img4 BSD_EXTRAS_BASE ]
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel config_imgsrc_access ]
+-#  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
++#  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo rosetta BSD_EXTRAS_DEV ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
+ #  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs quota config_volfs config_mnt_suid config_ext_resolver config_searchfs config_firmlinks config_file_leases config_rosv_startup config_mount_vm config_mount_prebootrecovery config_appledouble nullfs ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
 @@ -47,11 +47,11 @@
  #  MULTIPATH =      [ multipath mptcp ]
  #  IOKIT_BASE =     [ iokit iokitcpp no_kernel_hid config_sleep ]
@@ -28,7 +47,7 @@ index d8efa0e..2503e85 100644
  #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf PERF_EXTRAS_BASE ]
  #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
 -#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
-+#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection PERF_EXTRAS_DEV ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks alternate_debugger PERF_EXTRAS_DEV ]
  #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
  #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
  #if SOC_IS_VIRTUALIZED
@@ -50,6 +69,32 @@ index d8efa0e..2503e85 100644
  #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
  #  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tagging kernel_tbi]
  #  SECURITY_BASE =    [ config_macf config_audit kernel_integrity config_csr config_csr_from_dt config_secure_bsd_root config_supplemental_signatures second_static_trust_cache reslide_shared_cache ]
+diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
+index 1111111..2222222 100644
+--- a/osfmk/ipc/ipc_port.h
++++ b/osfmk/ipc/ipc_port.h
+@@ -200,7 +200,7 @@ struct ipc_port {
+ 	uint32_t                        ip_made_pid;    /* for debugging */
+ #endif  /* MACH_ASSERT */
+ };
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ xnu_static_assert_struct_size(struct ipc_port, 160);
+ #else /* DEVELOPMENT || DEBUG */
+ xnu_static_assert_struct_size(struct ipc_port, 144);
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 1111111..2222222 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -2278,6 +2278,8 @@ STARTUP(TUNABLES, STARTUP_RANK_LAST, kern_feature_override_init);
+ #if MACH_ASSERT
+ STATIC_IF_KEY_DEFINE_TRUE(mach_assert);
+ STATIC_IF_KEY_DEFINE_TRUE(lck_rw_debug);
++#else
++STATIC_IF_KEY_DEFINE_FALSE(mach_assert);
+ #endif
+ 
+ #if SCHED_HYGIENE_DEBUG
 diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
 index 9edf8c5..f08e61e 100644
 --- a/osfmk/kern/zalloc.c

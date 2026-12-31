@@ -2,7 +2,7 @@ diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
 index 6824ed8..824ba32 100644
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
-@@ -450,9 +450,69 @@ void userServerAckTimerExpired(void *, void *);
+@@ -450,9 +450,71 @@ void userServerAckTimerExpired(void *, void *);
  
  /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
  
@@ -32,7 +32,9 @@ index 6824ed8..824ba32 100644
 +	uint64_t deadline = 0;
 +
 +	beats++;
-+	kprintf("uke-heartbeat %llu\n", beats);
++	if (beats <= 5) {
++		kprintf("uke-heartbeat %llu\n", beats);
++	}
 +#if XNU_LAST_LOG_ARCHIVE
 +	/*
 +	 * The kernel's own log, into the reserved pram window: the firmware that boots next prints it as
@@ -49,7 +51,7 @@ index 6824ed8..824ba32 100644
 +	 */
 +	uke_log_snapshot("heartbeat");
 +#endif /* XNU_LAST_LOG_ARCHIVE */
-+	clock_interval_to_deadline(2, kSecondScale, &deadline);
++	clock_interval_to_deadline(beats <= 5 ? 2 : 30, kSecondScale, &deadline);
 +	thread_call_enter_delayed(gUkeHeartbeatCall, deadline);
 +}
 +#endif /* DEVELOPMENT || DEBUG */

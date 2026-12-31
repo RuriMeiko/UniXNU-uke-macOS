@@ -62,6 +62,10 @@ enum {
     BmSocDecimal, BmApdoMax, BmPowerMax, BmTypecMode, BmSmartChg,
     BmFg1Qmax, BmFg1Fcc, BmFg1Soh, BmFg1Cycle, BmSohNew,
     BmSlaveAuthentic,
+    /* Wireless Focus Pen magnetic charger telemetry (OP_BOARD_GET 0x50, Uke qti_battery_charger.ko) */
+    BmPenHall3, BmPenReverseState, BmPenSoc, BmPenTxState,
+    BmPenTxCurrent, BmPenTxVoltage, BmPenPlacementError,
+    BmPenMacLow, BmPenMacHigh,
     BmFields
 };
 
@@ -149,6 +153,7 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
 int sheng_battmgr_timeout(ShengBattmgr *b);
 int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length);
 void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s);
+int sheng_battmgr_pen_address(const ShengBattmgr *b, uint8_t address[6]);
 const char *sheng_battmgr_protocol_name(int protocol);
 const char *sheng_battmgr_health_name(int health);
 const char *sheng_battmgr_charge_type_name(int charge_type);

@@ -80,6 +80,51 @@ static const unsigned char touchMouseDescriptor[]={
     0x05,0x01,0x09,0x30,0x09,0x31,0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x02,0x81,0x02,
     0xc0,0xc0
 };
+// Report 8 (macOS Digitizer/Pen): Standard USB HID Pen/Stylus (UsagePage 0x0D, Usage 0x02/0x20),
+// matching OPPO Pad Mini's proven macOS 27.3 IOHIDEventDriver/WindowServer stylus pipeline.
+// Xiaomi Pad 7 11.2" 3:2 panel physical dimensions: 23.60 cm x 15.75 cm (logical 0..32767).
+// Report layout (10 bytes): [id=8, flags(Tip/Barrel/Invert/Eraser/InRange), x(u16), y(u16), pressure(u16 0..16383), tiltX(i8), tiltY(i8)]
+static const unsigned char stylusDescriptor[]={
+    0x05,0x0d,             // Usage Page (Digitizers)
+    0x09,0x02,             // Usage (Pen)
+    0xa1,0x01,             // Collection (Application)
+    0x85,0x08,             //   Report ID (8)
+    0x09,0x20,             //   Usage (Stylus)
+    0xa1,0x00,             //   Collection (Physical)
+    0x09,0x42,             //     Usage (Tip Switch)
+    0x09,0x44,             //     Usage (Barrel Switch)
+    0x09,0x3c,             //     Usage (Invert)
+    0x09,0x45,             //     Usage (Eraser)
+    0x09,0x32,             //     Usage (In Range)
+    0x15,0x00,0x25,0x01,   //     Logical Min 0, Max 1
+    0x75,0x01,0x95,0x05,   //     5 x 1-bit flags
+    0x81,0x02,             //     Input (Data, Var, Abs)
+    0x95,0x03,0x81,0x03,   //     3-bit padding
+    0x05,0x01,             //     Usage Page (Generic Desktop)
+    0x09,0x30,             //     Usage (X)
+    0x55,0x0e,0x65,0x11,   //     Unit Exponent (-2), Unit (cm) -> 0.01 cm
+    0x35,0x00,0x46,0x38,0x09, // Physical 0..2360 (23.60 cm)
+    0x26,0xff,0x7f,        //     Logical Max 32767
+    0x75,0x10,0x95,0x01,0x81,0x02,
+    0x09,0x31,             //     Usage (Y)
+    0x46,0x27,0x06,        //     Physical Max 1575 (15.75 cm)
+    0x26,0xff,0x7f,        //     Logical Max 32767
+    0x81,0x02,
+    0x05,0x0d,             //     Usage Page (Digitizers)
+    0x09,0x30,             //     Usage (Tip Pressure)
+    0x55,0x00,0x65,0x00,   //     Unit None
+    0x35,0x00,0x46,0xff,0x3f, // Physical 0..16383
+    0x26,0xff,0x3f,        //     Logical Max 16383
+    0x81,0x02,
+    0x09,0x3d,0x09,0x3e,   //     Usage (X Tilt), Usage (Y Tilt)
+    0x15,0xc4,0x25,0x3c,   //     Logical -60..60
+    0x35,0xc4,0x45,0x3c,   //     Physical -60..60
+    0x65,0x14,             //     Unit (Degrees)
+    0x75,0x08,0x95,0x02,0x81,0x02,
+    0xc0,0xc0
+};
+static volatile uint32_t gSharedTouchRotation=0;
+static volatile uint32_t gStylusInRange=0;
 #define TOUCH_FINGERS 10
 // Edge contacts (int-163). A contact that starts within ~3 mm of a panel edge carries kIOHIDDigitizerEventFromEdgeTip (0x800) in its
 // finger events' event mask for its whole life, as Apple's multitouch stack reports it (MultitouchHID). UIKit derives UITouch's edge
@@ -290,8 +335,11 @@ class NativeHidInput : public IOHIDDevice {
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
     bool touchOnly=false;
     bool buttonsOnly=false;
+    bool stylusOnly=false;
+    bool stylusPropsPublished=false;
     bool buttonReportPending=false;
     bool eventDriverFound=false;
+    char displayUuidText[37]={};
     IOReturn submitReport(IOMemoryDescriptor *report) {
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
         return handleReport(report,kIOHIDReportTypeInput,0);
@@ -487,8 +535,40 @@ class NativeHidInput : public IOHIDDevice {
         native_hid_input_observed(7,result);
         return result;
     }
+    static IOReturn stylusAction(OSObject *owner,void *arg0,void *,void *,void *) {
+        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);
+        if(!self || !arg0)return kIOReturnBadArgument;
+        if(!self->hasEventDriverCached())return kIOReturnNotReady;
+        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(arg0,10,kIODirectionNone);
+        IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
+        OSSafeReleaseNULL(buffer);
+        return result;
+    }
+    void ensureStylusDisplayProps() {
+        if(stylusPropsPublished || !displayUuidText[0])return;
+        IORegistryEntry *driver=eventDriver(this,4,true);
+        if(!driver)return;
+        driver->setProperty("Built-In",kOSBooleanTrue);
+        driver->setProperty("DisplayIntegrated",kOSBooleanTrue);
+        driver->setProperty("displayUUID",displayUuidText);
+        driver->setProperty("PrimaryUsagePage",static_cast<unsigned long long>(0x0d),32);
+        driver->setProperty("PrimaryUsage",static_cast<unsigned long long>(0x02),32);
+        if(IORegistryEntry *iface=driver->getParentEntry(gIOServicePlane)) {
+            iface->setProperty("Built-In",kOSBooleanTrue);
+            iface->setProperty("DisplayIntegrated",kOSBooleanTrue);
+            iface->setProperty("displayUUID",displayUuidText);
+            iface->setProperty("PrimaryUsagePage",static_cast<unsigned long long>(0x0d),32);
+            iface->setProperty("PrimaryUsage",static_cast<unsigned long long>(0x02),32);
+        }
+        stylusPropsPublished=true;
+    }
     static void tick(OSObject *owner,IOTimerEventSource *source) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
+        if(self->stylusOnly) {
+            self->ensureStylusDisplayProps();
+            source->setTimeoutMS(self->stylusPropsPublished ? 10000 : 1000);
+            return;
+        }
         native_hid_live_checkpoint(self);
         if(self->touchOnly){source->setTimeoutMS(1000);return;}
         if(!self->down && !(self->buttonsOnly ? self->hasEventDriverCached() : hasEventDriver(self,4))) {
@@ -514,6 +594,41 @@ class NativeHidInput : public IOHIDDevice {
 public:
     void setTouchOnly() {touchOnly=true;}
     void setButtonsOnly() {buttonsOnly=true;}
+    void setStylusOnly() {stylusOnly=true;}
+    IOReturn submitStylusReport(unsigned x,unsigned y,bool inRange,bool tipDown,unsigned pressure,int tiltX,int tiltY) {
+        if(!stylusOnly || !inputLoop)return kIOReturnNotReady;
+        const uint32_t deg=__atomic_load_n(&gSharedTouchRotation,__ATOMIC_RELAXED);
+        unsigned rx=(x>32767u)?32767u:x;
+        unsigned ry=(y>32767u)?32767u:y;
+        rotateNorm(deg,&rx,&ry);
+        int tx=tiltX,ty=tiltY;
+        switch(deg&0xfffu) {
+        case 90u:  {int t=tx;tx=ty;ty=t;break;}
+        case 180u: tx=-tx;ty=-ty;break;
+        case 270u: {int t=tx;tx=-ty;ty=-t;break;}
+        default:   break;
+        }
+        if(deg&0x1000u)tx=-tx;
+        if(deg&0x2000u)ty=-ty;
+        if(tx<-60)tx=-60;else if(tx>60)tx=60;
+        if(ty<-60)ty=-60;else if(ty>60)ty=60;
+        const uint16_t p=(inRange && tipDown) ? static_cast<uint16_t>(pressure>16383u?16383u:pressure) : 0u;
+        uint8_t flags=0u;
+        if(inRange) {
+            flags|=0x10u; // In Range
+            if(tipDown)flags|=0x01u; // Tip Switch
+        }
+        __atomic_store_n(&gStylusInRange,inRange?1u:0u,__ATOMIC_RELEASE);
+        unsigned char rep[10]={
+            0x08u,flags,
+            static_cast<unsigned char>(rx&0xffu),static_cast<unsigned char>((rx>>8)&0xffu),
+            static_cast<unsigned char>(ry&0xffu),static_cast<unsigned char>((ry>>8)&0xffu),
+            static_cast<unsigned char>(p&0xffu),static_cast<unsigned char>((p>>8)&0xffu),
+            static_cast<unsigned char>(static_cast<int8_t>(tx)),
+            static_cast<unsigned char>(static_cast<int8_t>(ty)),
+        };
+        return inputLoop->runAction(&NativeHidInput::stylusAction,this,rep);
+    }
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
     IOReturn setReport(IOMemoryDescriptor *report,IOHIDReportType type,IOOptionBits options) override {
         if(!touchOnly && !buttonsOnly) {
@@ -543,6 +658,7 @@ public:
             if(OSNumber *rotNum=OSDynamicCast(OSNumber,dict->getObject("uke-touch-rotation"))) {
                 const uint32_t deg=sanitizeRotation(rotNum->unsigned32BitValue());
                 __atomic_store_n(&touchRotationReq,deg,__ATOMIC_RELAXED);
+                __atomic_store_n(&gSharedTouchRotation,deg,__ATOMIC_RELAXED);
                 if(!mouseDown && prevIds[0]<0)touchRotationActive=deg;
                 setProperty("uke-touch-rotation",static_cast<uint64_t>(deg),32);
                 return kIOReturnSuccess;
@@ -551,13 +667,17 @@ public:
         return IOHIDDevice::setProperties(properties);
     }
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
-    OSString *newTransportString() const override {return OSString::withCString(touchOnly?"SPI":buttonsOnly?"SPMI":"Virtual");}
-    OSString *newProductString() const override {return OSString::withCString(touchOnly?"Offline touch digitizer":buttonsOnly?"Uke built-in buttons":"Offline HID input probe");}
+    OSString *newTransportString() const override {return OSString::withCString(stylusOnly?"SPI":touchOnly?"SPI":buttonsOnly?"SPMI":"Virtual");}
+    OSString *newProductString() const override {return OSString::withCString(stylusOnly?"Xiaomi Focus Pen Digitizer":touchOnly?"Offline touch digitizer":buttonsOnly?"Uke built-in buttons":"Offline HID input probe");}
     OSNumber *newVendorIDNumber() const override {return OSNumber::withNumber(0x05acULL,32);}
-    OSNumber *newProductIDNumber() const override {return OSNumber::withNumber(touchOnly?0x0265ULL:buttonsOnly?0x0266ULL:0x024fULL,32);}
+    OSNumber *newProductIDNumber() const override {return OSNumber::withNumber(stylusOnly?0x0267ULL:touchOnly?0x0265ULL:buttonsOnly?0x0266ULL:0x024fULL,32);}
     OSNumber *newCountryCodeNumber() const override {return OSNumber::withNumber(0ULL,32);}
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
+        if(stylusOnly) {
+            *out=IOBufferMemoryDescriptor::withBytes(stylusDescriptor,sizeof(stylusDescriptor),kIODirectionNone);
+            return *out?kIOReturnSuccess:kIOReturnNoMemory;
+        }
         if(buttonsOnly) {
             *out=IOBufferMemoryDescriptor::withBytes(buttonDescriptor,sizeof(buttonDescriptor),kIODirectionNone);
             return *out?kIOReturnSuccess:kIOReturnNoMemory;
@@ -582,7 +702,7 @@ public:
         // keyboard. This is a matching property, not a client entitlement.
         if(!setProperty("HIDDefaultBehavior",true))return false;
         unsigned touch=0;
-        const bool haveTouchArg=!buttonsOnly && (PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) || PE_parse_boot_argn("sheng-touch-hid",&touch,sizeof(touch)));
+        const bool haveTouchArg=!buttonsOnly && !stylusOnly && (PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) || PE_parse_boot_argn("sheng-touch-hid",&touch,sizeof(touch)));
         touchEnabled=haveTouchArg && (touch==1 || touch==2);
         touchMouseMode=haveTouchArg && touch==2;
         if(buttonsOnly){setProperty("Built-In",true);setProperty("UkePhysicalButtons",true);}
@@ -590,10 +710,14 @@ public:
         // report's fingers as one digitizer collection with a child per finger. Without it a touch screen gets one event per finger,
         // and backboardd takes each as the whole touch set, so no two fingers are ever down together for UIKit (no pinch, no
         // multi-finger or system gestures).
-        if((touchOnly||touchEnabled) && !touchMouseMode){
+        if(stylusOnly || ((touchOnly||touchEnabled) && !touchMouseMode)){
             setProperty("Built-In",true);
             setProperty("DisplayIntegrated",true);
-            setProperty("DigitizerCollectionDispatch",true);
+            if(!stylusOnly)setProperty("DigitizerCollectionDispatch",true);
+            else {
+                setProperty("PrimaryUsagePage",static_cast<unsigned long long>(0x0d),32);
+                setProperty("PrimaryUsage",static_cast<unsigned long long>(0x02),32);
+            }
             // Match NativeLegacyDisplay::containerID() (FNV-1a of /chosen/unique-chip-id + "builtin-display-container")
             // so macOS WindowServer (WSHIDDisplayEventListener::handle_digitizer_added) binds this digitizer to the
             // built-in display via displayUUID / kUSBContainerID instead of ignoring touch-screen reports.
@@ -613,11 +737,10 @@ public:
                 for(unsigned i=0;i<8;++i)u[half*8+i]=(uint8_t)(h>>(8*i));
             }
             u[6]=(uint8_t)((u[6]&0x0f)|0x50);u[8]=(uint8_t)((u[8]&0x3f)|0x80);
-            char uuidText[37];
-            snprintf(uuidText,sizeof(uuidText),"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+            snprintf(displayUuidText,sizeof(displayUuidText),"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
                      u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
-            setProperty("displayUUID",uuidText);
-            setProperty("kUSBContainerID",uuidText);
+            setProperty("displayUUID",displayUuidText);
+            setProperty("kUSBContainerID",displayUuidText);
         }
         else if(touchMouseMode){setProperty("Built-In",true);setProperty("DisplayIntegrated",true);}
         if(!IOHIDDevice::start(provider))return false;
@@ -630,24 +753,39 @@ public:
             PE_parse_boot_argn("touch-rotation",&rotArg,sizeof(rotArg));
             const uint32_t deg=sanitizeRotation(rotArg);
             __atomic_store_n(&touchRotationReq,deg,__ATOMIC_RELAXED);
+            __atomic_store_n(&gSharedTouchRotation,deg,__ATOMIC_RELAXED);
             touchRotationActive=deg;
             setProperty("uke-touch-rotation",static_cast<uint64_t>(deg),32);
             if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
         }
-        if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
+        if(!touchOnly && !stylusOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
+        if(stylusOnly)__atomic_store_n(&gStylusDevice,this,__ATOMIC_RELEASE);
         setProperty("OfflineInputProbe",true);
-        native_hid_input_observed(2,0);
+        if(!stylusOnly)native_hid_input_observed(2,0);
         timer->setTimeoutMS(1000);return true;
     }
     void stop(IOService *provider) override {
+        if(stylusOnly) {
+            __atomic_store_n(&gStylusDevice,static_cast<NativeHidInput *>(nullptr),__ATOMIC_RELEASE);
+            __atomic_store_n(&gStylusInRange,0u,__ATOMIC_RELEASE);
+        }
         if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
-        if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
+        if(!touchOnly && !stylusOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);
     }
     void free() override {OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
+    static NativeHidInput *gStylusDevice;
 };
+NativeHidInput *NativeHidInput::gStylusDevice=nullptr;
 OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}
 extern "C" IOService *native_hid_touch_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setTouchOnly();return device;}
 extern "C" IOService *native_hid_buttons_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setButtonsOnly();return device;}
+extern "C" IOService *native_hid_stylus_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setStylusOnly();return device;}
+extern "C" bool native_hid_pen_in_range(void) {return __atomic_load_n(&gStylusInRange,__ATOMIC_ACQUIRE)!=0u;}
+extern "C" int native_hid_pen_hover(unsigned x,unsigned y,bool inRange,bool tipDown,unsigned pressure,int tiltX,int tiltY,uint64_t) {
+    NativeHidInput *dev=__atomic_load_n(&NativeHidInput::gStylusDevice,__ATOMIC_ACQUIRE);
+    if(!dev)return -1;
+    return dev->submitStylusReport(x,y,inRange,tipDown,pressure,tiltX,tiltY)==kIOReturnSuccess ? 0 : -1;
+}

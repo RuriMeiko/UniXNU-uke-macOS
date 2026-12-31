@@ -32,6 +32,7 @@ static inline bool native_legacy_dp_debug() { return false; }
 extern "C" {
 #include "ShengAdsp.h"
 #include "ShengBattmgr.h"
+#include "UkePenPower.h"
 #include "ShengChargeAuth.h"
 }
 
@@ -156,6 +157,9 @@ class ShengBattery : public IOPMPowerSource {
     ShengBattmgr bm;
     ShengChargeAuth auth;
     ShengAdspChannel *channel = nullptr;
+    UkePenPowerState penPower{-1, -1, -1, {}, 0, 0};
+    int32_t penPlacement = -1, penTxMv = -1, penTxMa = -1, penTxState = -1, penReverse = -1;
+    bool penPublishedOnce = false;
 
     bool observeCable() {
         uint32_t generation = 0, status = 0;
@@ -403,7 +407,8 @@ class ShengBattery : public IOPMPowerSource {
 
     uint32_t nextRefreshMs() const {
         const bool ext = ((bm.valid >> BmUsbOnline) & 1) && bm.value[BmUsbOnline] != 0;
-        return ext ? kRefreshChgMs : kRefreshMs;
+        const bool penDocked = penPower.docked == 1;
+        return (ext || penDocked) ? kRefreshChgMs : kRefreshMs;
     }
     void subscribe() {
         uint8_t enable[SHENG_BATTMGR_ENABLE_BYTES];
@@ -518,7 +523,66 @@ class ShengBattery : public IOPMPowerSource {
         native_charger_stats[14] = (int32_t)(bm.limit_sets | ((uint32_t)bm.limit_tries << 8) | ((uint32_t)(bm.limit_port & 0xff) << 16));
         native_charger_stats[15] = bm.limit_result;
     }
+    void publishPenPower() {
+        const auto read = [this](unsigned field) -> int32_t {
+            return ((bm.valid >> field) & 1u) ? bm.value[field] : -1;
+        };
+        const int32_t hall = read(BmPenHall3);
+        const int32_t percent = read(BmPenSoc);
+        const int32_t tx = read(BmPenTxState);
+        const int32_t voltage = read(BmPenTxVoltage);
+        const int32_t current = read(BmPenTxCurrent);
+        const int32_t placement = read(BmPenPlacementError);
+        const int32_t reverse = read(BmPenReverseState);
+        int32_t charging = -1;
+        if (tx == 0) charging = 0;
+        else if (tx == 201 && voltage >= 0 && current >= 0) charging = (voltage > 0 && current > 0) ? 1 : 0;
+        UkePenPowerState state{
+            (hall == 0 || hall == 1) ? (1 - hall) : -1,
+            (percent >= 0 && percent <= 100) ? percent : -1,
+            charging,
+            {}, 0, 0,
+        };
+        state.address_valid = static_cast<uint8_t>(sheng_battmgr_pen_address(&bm, state.address));
+        const bool changed = !penPublishedOnce ||
+            state.docked != penPower.docked || state.percent != penPower.percent ||
+            state.charging != penPower.charging || state.address_valid != penPower.address_valid ||
+            placement != penPlacement || tx != penTxState || reverse != penReverse ||
+            memcmp(state.address, penPower.address, sizeof(state.address)) != 0;
+        if (!changed) return;
+        penPower = state;
+        penPlacement = placement;
+        penTxMv = voltage;
+        penTxMa = current;
+        penTxState = tx;
+        penReverse = reverse;
+        penPublishedOnce = true;
+        setProperty(UKE_PEN_POWER_PROPERTY, &state, sizeof(state));
+        if (OSDictionary *d = OSDictionary::withCapacity(10)) {
+            dictNum(d, "Docked", state.docked);
+            dictNum(d, "Charging", state.charging);
+            dictNum(d, "Percent", state.percent);
+            dictNum(d, "PlacementError", placement);
+            dictNum(d, "TxState", tx);
+            dictNum(d, "TxVoltage", voltage);
+            dictNum(d, "TxCurrent", current);
+            dictNum(d, "Reverse", reverse);
+            if (state.address_valid) {
+                char mac[20];
+                snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                         state.address[0], state.address[1], state.address[2],
+                         state.address[3], state.address[4], state.address[5]);
+                dictStr(d, "Address", mac);
+            }
+            setProperty("UkePenPower", d);
+            d->release();
+        }
+        IOLog("UKE PEN power docked=%d soc=%d chg=%d tx=%d vi=%d/%d place=%d rev=%d addr=%u\n",
+              state.docked, state.percent, state.charging, tx, voltage, current,
+              placement, reverse, (unsigned)state.address_valid);
+    }
     void publish() {
+        publishPenPower();
         constexpr uint64_t required = (UINT64_C(1) << BmStatus) | (UINT64_C(1) << BmPresent) | (UINT64_C(1) << BmCapacity) |
             (UINT64_C(1) << BmVoltage) | (UINT64_C(1) << BmCurrent) | (UINT64_C(1) << BmTemperature) | (UINT64_C(1) << BmUsbOnline);
         printf("UKE BATTERY: refresh=%u valid=%016llx required=%016llx responses=%u errors=%u timeouts=%u\n",

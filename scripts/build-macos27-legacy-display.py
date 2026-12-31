@@ -691,10 +691,15 @@ if hid_abi_path.is_file():
                           (nvt_dir / 'NvtTouchCore.c', 'NvtTouchCore.o'),
                           (ROOT / 'build/native-touch/NvtFirmware.c', 'NvtFirmware.o')):
         compile_c(c_src, HID_OUT / c_name, ('-I', str(spi_dir), '-I', str(nvt_dir)))
+    pen_sysctl_objs = []
+    if (KITS / 'UkePenFrameSysctl.c').is_file():
+        compile_c(KITS / 'UkePenFrameSysctl.c', HID_OUT / 'UkePenFrameSysctl.o',
+                  ('-I', str(KITS)), record='bsd/DEVELOPMENT/kern_exec.o.json')
+        pen_sysctl_objs = [HID_OUT / 'UkePenFrameSysctl.o']
     extra_objects += [
         hid_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o', HID_OUT / 'HidInputProbe.o',
         HID_OUT / 'TouchProbe.o', HID_OUT / 'GeniSpi.o', HID_OUT / 'NvtProtocol.o',
-        HID_OUT / 'NvtTouchCore.o', HID_OUT / 'NvtFirmware.o',
+        HID_OUT / 'NvtTouchCore.o', HID_OUT / 'NvtFirmware.o', *pen_sysctl_objs,
     ]
     if kb_enabled:
         kb_remoteproc = ROOT / 'kits/Sm7675Platform/remoteproc'

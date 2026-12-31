@@ -16,6 +16,8 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include "UkePenFrames.h"
 extern "C" {
 // The module sources live under the build tree's drivers/ (the tree links this package as kits/uke, so a
 // path relative to the package no longer reaches them); the builder adds their directories with -I.
@@ -32,6 +34,9 @@ extern bool uke_keyboard_lid_closed(void) __attribute__((weak_import));
 extern bool uke_screen_is_off(void) __attribute__((weak_import));
 extern int uke_screen_wait(uint32_t seen, uint32_t timeout_ms, uint32_t *now) __attribute__((weak_import));
 extern volatile uint32_t armcpu_gic_ready __attribute__((weak_import));
+extern int native_hid_pen_hover(unsigned x, unsigned y, bool inRange, bool tipDown, unsigned pressure,
+                                int tiltX, int tiltY, uint64_t sampleTicks) __attribute__((weak_import));
+extern bool native_hid_pen_in_range(void) __attribute__((weak_import));
 }
 
 extern "C" {
@@ -54,6 +59,86 @@ void native_touch_set_sink(void (*sink)(void *), void *context) {gTouchSinkConte
 }
 
 namespace {
+static_assert(NVT_THP_PEN_FRAME_MAX == UKE_PEN_FRAME_CAPACITY, "pen frame capacity match");
+static_assert(NVT_THP_HEADER_LEN == UKE_PEN_SPI_PREFIX, "pen spi prefix match");
+
+struct PenStream {
+    static constexpr unsigned capacity = 8;
+    IOLock *lock;
+    uint32_t generation;
+    uint64_t sequence;
+    uint64_t dequeuedSequence, dequeuedNs, submittedSequence;
+    unsigned head, count;
+    bool active;
+    UkePenFrame records[capacity];
+};
+static PenStream *gPenStream;
+static volatile uint32_t gPenModeReq = 0;
+static volatile uint32_t gPenModeActive = 0;
+
+uint64_t penCaptureTime() {
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+    return ns;
+}
+
+bool isPenType(unsigned type) { return type == 17u || type == 29u; }
+
+void ensurePenStream(bool enable) {
+    auto *stream = __atomic_load_n(&gPenStream, __ATOMIC_ACQUIRE);
+    if (enable) {
+        if (!stream) {
+            stream = static_cast<PenStream *>(IOMallocZero(sizeof(PenStream)));
+            if (!stream) return;
+            stream->lock = IOLockAlloc();
+            if (!stream->lock) {
+                IOFree(stream, sizeof(PenStream));
+                return;
+            }
+            stream->generation = 1;
+            stream->active = true;
+            __atomic_store_n(&gPenStream, stream, __ATOMIC_RELEASE);
+            IOLog("UKE PEN input queue started\n");
+            return;
+        }
+        IOLockLock(stream->lock);
+        if (!stream->active) {
+            stream->active = true;
+            stream->generation++;
+            stream->head = stream->count = 0;
+        }
+        IOLockUnlock(stream->lock);
+    } else if (stream) {
+        IOLockLock(stream->lock);
+        stream->active = false;
+        stream->count = 0;
+        IOLockWakeup(stream->lock, &stream->count, false);
+        IOLockUnlock(stream->lock);
+    }
+}
+
+void streamPenFrame(const uint8_t *frame, unsigned length, uint64_t ns) {
+    auto *stream = __atomic_load_n(&gPenStream, __ATOMIC_ACQUIRE);
+    if (!stream || length > UKE_PEN_FRAME_CAPACITY) return;
+    IOLockLock(stream->lock);
+    if (stream->active) {
+        const bool wasEmpty = stream->count == 0;
+        if (stream->count == PenStream::capacity) {
+            stream->head = (stream->head + 1) % PenStream::capacity;
+            --stream->count;
+        }
+        auto &record = stream->records[(stream->head + stream->count++) % PenStream::capacity];
+        record.version = UKE_PEN_FRAME_ABI;
+        record.generation = stream->generation;
+        record.sequence = ++stream->sequence;
+        record.continuous_ns = ns;
+        record.length = length;
+        memcpy(record.bytes, frame, length);
+        if (wasEmpty) IOLockWakeup(stream->lock, &stream->count, true);
+    }
+    IOLockUnlock(stream->lock);
+}
+
 struct Region {OSSharedPtr<IOMemoryMap> keep; uintptr_t va = 0;};
 
 bool mapRegion(uint64_t phys, uint64_t length, Region &region) {
@@ -687,7 +772,7 @@ static void touchThread(void *, wait_result_t) {
         IOLog("UKE TCH: geni+rcg ok rcg%08x %lluHz d%u\n", s->rcgCfg, (unsigned long long)s->rcgHz, s->div);
         s->tx = static_cast<uint8_t *>(IOMalloc(NVT_TRANSFER_LEN + 8));
         s->rx = static_cast<uint8_t *>(IOMalloc(NVT_READ_MAX + 2));
-        s->frame = static_cast<uint8_t *>(IOMalloc(NVT_THP_FRAME_LEN));
+        s->frame = static_cast<uint8_t *>(IOMalloc(NVT_THP_PEN_FRAME_MAX));
         s->matrix = static_cast<int16_t *>(IOMalloc(NVT_NODES * sizeof(int16_t)));
         if (!s->tx || !s->rx || !s->frame || !s->matrix) {fail(6, -12); break;}
         s->bus = (struct nvt_bus){s, busXfer, busDelay};
@@ -800,6 +885,14 @@ static void touchThread(void *, wait_result_t) {
             const int gmOk = nvt_set_custom_cmd(&s->chip, 0x0f, 1);
             IOLog("UKE TCH: game_mode=1 ok=%d\n", gmOk);
         }
+        unsigned bootPencil = 0;
+        if (PE_parse_boot_argn("uke-pencil", &bootPencil, sizeof bootPencil)) {
+            const uint32_t initMode = (bootPencil == 4u) ? 3u : (bootPencil <= 3u ? bootPencil : 0u);
+            __atomic_store_n(&gPenModeReq, initMode, __ATOMIC_RELEASE);
+        }
+        uint32_t penModeActive = 0;
+        uint64_t recentPen = 0;
+        unsigned penFramesSeen = 0, penRetryRecovered = 0, penRetryFailed = 0;
         bool irqArmed = !pollOnly && armTouchIrq(*s);
         bool spiIrqArmed = armSpiDmaIrq(*s);
         unsigned irqRetryTick = 0;
@@ -810,6 +903,21 @@ static void touchThread(void *, wait_result_t) {
         bool justWoke = false;
         struct touch_lid_gate lidGate = TOUCH_LID_GATE_INIT;
         for (;;) {
+            const uint32_t reqMode = __atomic_load_n(&gPenModeReq, __ATOMIC_ACQUIRE);
+            if (reqMode != penModeActive) {
+                int rollback = 0;
+                const int status = nvt_set_pen_scan(&s->chip, static_cast<uint8_t>(reqMode), &rollback);
+                IOLog("UKE PEN scan mode=%u status=%d rollback=%d\n", reqMode, status, rollback);
+                if (!status) {
+                    penModeActive = reqMode;
+                    __atomic_store_n(&gPenModeActive, penModeActive, __ATOMIC_RELEASE);
+                    ensurePenStream(penModeActive != 0);
+                    dozeAsked = false;
+                    if (penModeActive != 0) recentPen = mach_absolute_time();
+                } else {
+                    __atomic_store_n(&gPenModeReq, penModeActive, __ATOMIC_RELEASE);
+                }
+            }
             // Retry attaching TLMM GPIO 54 (shared) and GENI SE4 DMA IRQ once ArmCpu finishes GIC bring-up.
             if (((!irqArmed && !pollOnly && native_touch_irq_stats[0] != 2) ||
                  (!spiIrqArmed && native_touch_spi_irq_stats[0] != 2)) && (++irqRetryTick & 15) == 0) {
@@ -876,10 +984,12 @@ static void touchThread(void *, wait_result_t) {
                 const bool high = (rd32(s->tlmmIrq.va, 4) & 1) != 0;
                 s->irqHigh = high;
                 if (high) ++s->irqSeen;
-                uint8_t pk[NVT_THP_PEEK_LEN];
+                uint8_t pk[NVT_THP_PEN_PEEK_LEN];
                 native_touch_loop_step = 2;
                 const uint64_t peekAt = mach_absolute_time();
-                if (nvt_peek_frame_header(&s->chip, pk)) {fail(11, NVT_ERR_BUS); break;}
+                const int peekStatus = penModeActive ? nvt_peek_pen_header(&s->chip, pk)
+                                                     : nvt_peek_frame_header(&s->chip, pk);
+                if (peekStatus) {fail(11, NVT_ERR_BUS); break;}
                 touchCostAdd(6, peekAt);
                 native_touch_cost[1] = native_touch_cost[1] + 1;
                 native_touch_loop_step = 3;
@@ -889,13 +999,51 @@ static void touchThread(void *, wait_result_t) {
                 if (!nvt_peek_valid(pk)) {++s->bad; native_touch_cost[3] = native_touch_cost[3] + 1; break;}
                 const unsigned counter = nvt_peek_counter(pk), type = nvt_peek_type(pk);
                 if (counter == lastCounter) {native_touch_cost[2] = native_touch_cost[2] + 1; break;}
+                const uint32_t previousCounter = lastCounter;
                 lastCounter = counter;
                 ++s->fresh;
                 s->lastType = type;
                 native_touch_doze[3] = type;
-                if (type != 2 && type != 4) continue;
+                const bool finger = (type == 2 || type == 4);
+                const unsigned payloadType = penModeActive ? pk[56] : 0u;
+                const bool penPacket = penModeActive && (isPenType(type) || isPenType(payloadType));
+                if (!finger && !penPacket) continue;
                 native_touch_loop_step = 4;
                 const uint64_t readAt = mach_absolute_time();
+                if (penPacket) {
+                    const size_t penLen = nvt_pen_frame_length(pk);
+                    if (!penLen) {++s->bad; continue;}
+                    const bool compact = (payloadType == 29u || payloadType == 17u) && penLen == NVT_THP_PEN_FRAME_MAX;
+                    int readStatus = compact ? nvt_read_pen_sample(&s->chip, s->frame)
+                                             : nvt_read_pen_frame(&s->chip, s->frame, penLen);
+                    if (compact && !readStatus && !nvt_pen_sample_valid(s->frame, NVT_THP_PEN_SAMPLE_LEN)) {
+                        readStatus = nvt_read_pen_sample(&s->chip, s->frame);
+                        const bool recovered = !readStatus && nvt_pen_sample_valid(s->frame, NVT_THP_PEN_SAMPLE_LEN);
+                        if (recovered) ++penRetryRecovered; else ++penRetryFailed;
+                        if (!readStatus && !recovered) {++s->bad; break;}
+                    }
+                    if (readStatus) {fail(11, NVT_ERR_BUS); break;}
+                    touchCostAdd(7, readAt);
+                    native_touch_cost[4] = native_touch_cost[4] + 1;
+                    native_touch_loop_step = 5;
+                    ++s->reads;
+                    if (!nvt_frame_header_valid(s->frame)) {++s->bad; continue;}
+                    if (compact) {
+                        lastCounter = nvt_frame_counter(s->frame);
+                        if (lastCounter == previousCounter) break;
+                    }
+                    const size_t bytesRead = compact ? NVT_THP_PEN_SAMPLE_LEN : penLen;
+                    streamPenFrame(s->frame, static_cast<unsigned>(bytesRead), penCaptureTime());
+                    recentPen = mach_absolute_time();
+                    lastContact = recentPen;
+                    dozeAsked = false;
+                    if (++penFramesSeen <= 4 || (penFramesSeen & 1023u) == 0) {
+                        IOLog("UKE PEN frame #%u type=%u payload=%u len=%u mode=%u\n",
+                              penFramesSeen, type, payloadType, (unsigned)bytesRead, penModeActive);
+                    }
+                    if (irqArmed && gTouchIrqEvents == seen) break;
+                    continue;
+                }
                 if (nvt_read_frame(&s->chip, s->frame)) {fail(11, NVT_ERR_BUS); break;}
                 touchCostAdd(7, readAt);
                 native_touch_cost[4] = native_touch_cost[4] + 1;
@@ -913,6 +1061,7 @@ static void touchThread(void *, wait_result_t) {
                 s->mn = mn; s->mx = mx;
                 struct nvt_contact out[NVT_SLOTS];
                 native_touch_loop_step = 6;
+                s->core->pen_in_range = (penModeActive != 0) && &native_hid_pen_in_range && native_hid_pen_in_range();
                 const int n = nvt_touch_process(s->core, matrix, type, out, NVT_SLOTS);
                 native_touch_loop_step = 7;
                 native_touch_frames = native_touch_frames + 1;
@@ -946,7 +1095,7 @@ static void touchThread(void *, wait_result_t) {
             lastWake = now;
             if (dozeAsked) {
                 native_touch_doze[2] = native_touch_doze[2] + 1;
-            } else if (now - lastContact >= dozeAfter) {
+            } else if ((!penModeActive || (now - recentPen >= dozeAfter)) && now - lastContact >= dozeAfter) {
                 dozeAsked = true;
                 native_touch_doze[0] = native_touch_doze[0] + 1;
                 native_touch_doze[2] = 0;
@@ -983,6 +1132,70 @@ static void touchThread(void *, wait_result_t) {
         }
     } while (0);
     rows(*s);
+}
+
+extern "C" uint32_t uke_pen_mode_get(void) {
+    return __atomic_load_n(&gPenModeActive, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int uke_pen_mode_set(uint32_t mode) {
+    if (mode > 3u) return EINVAL;
+    __atomic_store_n(&gPenModeReq, mode, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gTouchIrqEvents, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gTouchIrqEvents);
+    return 0;
+}
+
+extern "C" size_t uke_pen_frame_take(UkePenFrame *record) {
+    auto *stream = __atomic_load_n(&gPenStream, __ATOMIC_ACQUIRE);
+    if (!stream) return 0;
+    IOLockLock(stream->lock);
+    if (stream->active && !stream->count) {
+        uint64_t deadline;
+        clock_interval_to_deadline(2, kMillisecondScale, &deadline);
+        IOLockSleepDeadline(stream->lock, &stream->count, deadline, THREAD_INTERRUPTIBLE);
+    }
+    size_t length = 0;
+    if (stream->active && stream->count) {
+        const auto &source = stream->records[stream->head];
+        length = offsetof(UkePenFrame, bytes) + source.length;
+        memcpy(record, &source, length);
+        stream->dequeuedSequence = source.sequence;
+        stream->dequeuedNs = source.continuous_ns;
+        stream->head = (stream->head + 1) % PenStream::capacity;
+        --stream->count;
+    }
+    IOLockUnlock(stream->lock);
+    return length;
+}
+
+extern "C" int uke_pen_hover_submit(const UkePenHoverReport *report) {
+    auto *stream = __atomic_load_n(&gPenStream, __ATOMIC_ACQUIRE);
+    if (!stream || !&native_hid_pen_hover) return ENODEV;
+    const bool tipDown = report->tip_state == UKE_PEN_TIP_CONTACT ||
+        (report->tip_state == UKE_PEN_TIP_FROM_PRESSURE && report->pressure);
+    if (report->in_range > 1 || report->x > 32767 || report->y > 32767 ||
+        report->pressure > 16383 || report->tip_state > UKE_PEN_TIP_CONTACT ||
+        (!report->in_range && tipDown) || (!tipDown && report->pressure) ||
+        report->tilt_x < -60 || report->tilt_x > 60 || report->tilt_y < -60 || report->tilt_y > 60) return EINVAL;
+    uint64_t sampleTicks = 0;
+    if (report->in_range) {
+        IOLockLock(stream->lock);
+        const uint64_t now = penCaptureTime();
+        const bool active = stream->active && report->generation == stream->generation && report->sequence &&
+            report->sequence == stream->dequeuedSequence && stream->dequeuedNs <= now &&
+            now - stream->dequeuedNs < 100000000;
+        if (active && report->sequence != stream->submittedSequence) {
+            uint64_t ticks;
+            nanoseconds_to_absolutetime(stream->dequeuedNs, &ticks);
+            sampleTicks = continuoustime_to_absolutetime(ticks);
+            stream->submittedSequence = report->sequence;
+        }
+        IOLockUnlock(stream->lock);
+        if (!active) return ESTALE;
+    }
+    return native_hid_pen_hover(report->x, report->y, report->in_range, tipDown, report->pressure,
+                                report->tilt_x, report->tilt_y, sampleTicks) ? EIO : 0;
 }
 
 extern "C" void native_touch_probe(void) {

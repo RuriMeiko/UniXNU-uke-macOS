@@ -2122,7 +2122,7 @@ void heartbeat() {
         registerExecObserver();
         if (!(gxOn() && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR))) gicRow();
         if (t == 4 || t == 40 || t == 120) ipiSelfTest();
-        IOSleep(2000);
+        IOSleep(t < 30 ? 2000 : 15000);
     }
 }
 

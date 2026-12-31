@@ -72,9 +72,21 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmFg1Soh]        = {SHENG_BATTMGR_OP_BOARD_GET,   0xc5, 1},
     [BmFg1Cycle]      = {SHENG_BATTMGR_OP_BOARD_GET,   0xc7, 1},
     [BmSohNew]        = {SHENG_BATTMGR_OP_BOARD_GET,   0xfb, 1},
+    /* Wireless Focus Pen magnetic dock / Qi-TX telemetry (owner 32778, verified from uke qti_battery_charger.ko) */
+    [BmPenHall3]          = {SHENG_BATTMGR_OP_BOARD_GET, 0x64, 0},
+    [BmPenReverseState]   = {SHENG_BATTMGR_OP_BOARD_GET, 0x48, 0},
+    [BmPenSoc]            = {SHENG_BATTMGR_OP_BOARD_GET, 0x63, 0},
+    [BmPenTxState]        = {SHENG_BATTMGR_OP_BOARD_GET, 0x6a, 0},
+    [BmPenTxCurrent]      = {SHENG_BATTMGR_OP_BOARD_GET, 0x61, 0},
+    [BmPenTxVoltage]      = {SHENG_BATTMGR_OP_BOARD_GET, 0x62, 0},
+    [BmPenPlacementError] = {SHENG_BATTMGR_OP_BOARD_GET, 0x6b, 0},
+    [BmPenMacLow]         = {SHENG_BATTMGR_OP_BOARD_GET, 0x5f, 0},
+    [BmPenMacHigh]        = {SHENG_BATTMGR_OP_BOARD_GET, 0x60, 0},
 };
 _Static_assert(BmFields <= 64, "battery validity bitmap");
 #define NO_CYCLE 0xff
+static const uint64_t kPenAddressFields = (UINT64_C(1) << BmPenMacLow) |
+    (UINT64_C(1) << BmPenMacHigh);
 
 static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}
 static uint32_t le32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
@@ -117,6 +129,12 @@ uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
 static void skip_to_wanted(ShengBattmgr *b)
 {
     while (b->cursor < BmFields) {
+        /* Only query pen BLE MAC when Hall3 confirms a pen is magnetically docked (0 = docked). */
+        if (b->cursor >= BmPenMacLow &&
+            (!(b->valid & (UINT64_C(1) << BmPenHall3)) || b->value[BmPenHall3] != 0)) {
+            b->cursor = BmFields;
+            break;
+        }
         const uint64_t bit = UINT64_C(1) << b->cursor;
         if (kFields[b->cursor].opcode &&
             (!kFields[b->cursor].slow || b->slow_due) &&
@@ -383,7 +401,9 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     b->responses++;
     const int signed_field = b->cursor == BmCurrent || b->cursor == BmTemperature ||
         b->cursor == BmUsbCurrent || b->cursor == BmTimeToEmpty || b->cursor == BmTimeToFull ||
-        b->cursor == BmCpBusCurrent || b->cursor == BmAdapterId;
+        b->cursor == BmCpBusCurrent || b->cursor == BmAdapterId ||
+        b->cursor == BmPenMacLow || b->cursor == BmPenMacHigh ||
+        b->cursor == BmPenReverseState || b->cursor == BmPenPlacementError;
     const int bad_value = (!signed_field && value > 0x7fffffffu) ||
         (b->cursor == BmCapacity && value > 10000) ||
         (b->cursor == BmPresent && value > 1) ||
@@ -402,6 +422,17 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     }
     advance(b);
     return finish(b) ? BmCycleDone : BmAnswer;
+}
+
+int sheng_battmgr_pen_address(const ShengBattmgr *b, uint8_t address[6])
+{
+    const uint64_t required = (UINT64_C(1) << BmPenHall3) | kPenAddressFields;
+    if ((b->valid & required) != required || b->value[BmPenHall3] != 0) return 0;
+    const uint64_t mac = ((uint64_t)(uint32_t)b->value[BmPenMacHigh] << 32) |
+        (uint32_t)b->value[BmPenMacLow];
+    if (!mac || mac == UINT64_C(0xffffffffffff)) return 0;
+    for (unsigned i = 0; i < 6; ++i) address[i] = (uint8_t)(mac >> (8 * (5 - i)));
+    return 1;
 }
 
 /* Classify active charging protocol across QC2.0 / QC3.0 / QC3+ / PD2.0 / PD3.0 / PPS / MI FC2.0.

@@ -325,6 +325,9 @@ cmd_silicon_daemons() {
     install)
       require_root
       set_sysctl kern.unixnu_ufs_spin 35
+      set_sysctl vm.shared_region_unnest_logging 0
+      # Disable IPv4 DHCP on USB NCM en1 (IPv6 link-local fe80:: stays active) to stop configd bpf0/DHCP spin
+      run networksetup -setv4off "Ethernet Adapter (en1)" || true
       run mkdir -p /usr/local/libexec /Library/LaunchDaemons
       run cp "$SCRIPT_DIR/pad7-shader-sync.sh" "$BIN_SHD"
       run chown root:wheel "$BIN_SHD"

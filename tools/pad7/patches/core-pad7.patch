@@ -20,6 +20,19 @@ index f0fd0f3..c61d430 100644
                  '-I', str(ROOT / 'build/sheng-gmu'), '-I', str(ROOT / 'build/adreno740/include')]
  (out / 'compile-command.json').write_text(json.dumps(command, indent=2) + '\n')
  result = subprocess.run(command, cwd=record['directory'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+diff --git a/scripts/build-libpthread-kernel.py b/scripts/build-libpthread-kernel.py
+index c23a6b7..51196c6 100644
+--- a/scripts/build-libpthread-kernel.py
++++ b/scripts/build-libpthread-kernel.py
+@@ -56,7 +56,7 @@ def compile_one(source, destination, namespace=None):
+                    '-isysroot', sdk, '-mkernel', '-ffreestanding', '-fno-builtin', '-fno-stack-check',
+                    '-std=gnu11', '-fblocks', '-O2', '-mno-implicit-float',
+                    '-DKERNEL=1', '-DKERNEL_PRIVATE=1', '-DXNU_KERNEL_PRIVATE=1',
+-                   '-DMACH_KERNEL_PRIVATE=1', '-DMACH_ASSERT=1', '-DDEBUG=1',
++                   '-DMACH_KERNEL_PRIVATE=1', '-DMACH_ASSERT=0', '-DDEBUG=0',
+                    '-D__PTHREAD_EXPOSE_INTERNALS__=1', '-DABSOLUTETIME_SCALAR_TYPE=1', '-DNEEDS_SCHED_CALL_T=1',
+                    '-I', str(SOURCE / 'private'), '-I', str(SOURCE / 'include'), '-I', str(SOURCE),
+                    '-I', str(framework / 'PrivateHeaders'), '-I', str(framework / 'Headers'),
 diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
 index 6be36da..3a27435 100755
 --- a/scripts/build-xnu-4k-baseline.sh
