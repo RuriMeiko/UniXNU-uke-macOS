@@ -195,7 +195,23 @@ size_t rxBytes(void *,const uint8_t *bytes,size_t n) {
     }
     bt.rx_sequence+=n;return qbt_receive(bt.core,bytes,n);
 }
-size_t nativeRx(void *,const uint8_t *bytes,size_t n){return qbt_transport_receive(bytes,(uint32_t)n);}
+size_t nativeRx(void *,const uint8_t *bytes,size_t n) {
+    // Workaround for macOS 27.3 bluetoothd stalling in LE_READY_WAIT_FOR_PHY on WCN6750:
+    // clear LE 2M PHY (feature bit 8 = byte 1 bit 0) in HCI_LE_Read_Local_Supported_Features (0x2003)
+    // Command Complete (0x04 0x0e 0x0c num 0x03 0x20 0x00 feat[8]) unless bt-le2m=1 is set.
+    if (n == 15 && bytes[0] == 0x04 && bytes[1] == 0x0e && bytes[2] == 0x0c &&
+        bytes[4] == 0x03 && bytes[5] == 0x20 && bytes[6] == 0x00 && (bytes[8] & 0x01u)) {
+        unsigned keep2m = 0;
+        PE_parse_boot_argn("bt-le2m", &keep2m, sizeof(keep2m));
+        if (!keep2m) {
+            uint8_t patched[15];
+            memcpy(patched, bytes, sizeof(patched));
+            patched[8] &= static_cast<uint8_t>(~0x01u);
+            return qbt_transport_receive(patched, static_cast<uint32_t>(n));
+        }
+    }
+    return qbt_transport_receive(bytes,(uint32_t)n);
+}
 size_t writeUart(void *,const uint8_t *p,size_t n){return qbt_geni_write(&bt.geni,p,n);}
 bool drained(void *){return bt.gated || qbt_geni_drained(&bt.geni);}
 int flow(void *,bool enabled){qbt_geni_set_flow(&bt.geni,enabled);return 0;}
