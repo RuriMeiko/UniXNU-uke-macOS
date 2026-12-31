@@ -25,6 +25,9 @@ on:
   push:
     branches:
       - 'ci-*'
+      - 'ruri/pad7-dual'
+    paths:
+      - '.github/workflows/build-kernel-min.yml'
   workflow_dispatch:
     inputs:
       defconfig:
@@ -84,6 +87,7 @@ env:
   UKE_RAM_SKU: ${{ inputs.ram_sku || 'auto' }}
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
+  XNU_UBSAN_MINIMAL_RUNTIME: '0'
   # Do NOT export UNIXNU_OUT / UNIXNU_DEVICE here: scripts/unixnu/config.py reads them as the output
   # root and the device directory, so reusing either name makes every later command look for
   # state.json in the wrong place ("unixnu: no configuration"). This workflow uses UKE_*_DIR instead.
@@ -97,7 +101,7 @@ jobs:
 
   kernel:
     needs: prepare-firmware
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 180
 
     steps:
@@ -123,6 +127,25 @@ jobs:
           repository: ${{ env.UKE_CORE_REPO }}
           ref: ${{ env.UKE_CORE_REF }}
           path: UniXNU
+
+      - name: Apply Pad 7 core patches (core-pad7.patch + QcaBluetooth EL1 flags)
+        run: |
+          if [ -f UniXNU-uke/tools/pad7/patches/core-pad7.patch ]; then
+            git -C UniXNU apply --check ../UniXNU-uke/tools/pad7/patches/core-pad7.patch && \
+              git -C UniXNU apply ../UniXNU-uke/tools/pad7/patches/core-pad7.patch || \
+              echo "core-pad7.patch already applied or skipped"
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('UniXNU/scripts/build-qca-bluetooth.py')
+          if p.exists():
+              t = p.read_text()
+              if '-mgeneral-regs-only' not in t:
+                  t = t.replace("'-mno-implicit-float'", "'-mno-implicit-float', '-mgeneral-regs-only'")
+              t = t.replace("'-flto=full'", "'-O2'")
+              p.write_text(t)
+              print('Patched build-qca-bluetooth.py')
+          PY
 
       # Same kind of guard, for the half of the build that lives in the core: this job tracks a core
       # *branch*, so a core one commit behind silently changes what the board builds. b276 spent 21
@@ -375,6 +398,12 @@ jobs:
           ./unixnu defconfig ${{ env.UKE_DEFCONFIG }} -D ../UniXNU-uke
           ./unixnu tree -D ../UniXNU-uke
           OUT=$(./unixnu status --json -D ../UniXNU-uke | python3 -c 'import json,sys;print(json.load(sys.stdin)["output"])')
+          if [ -d "$OUT/tree/drivers/QcomGeniSpi" ] && [ -f ../UniXNU-uke/tools/pad7/patches/genispi-dma-irq.patch ]; then
+            patch -d "$OUT/tree/drivers/QcomGeniSpi" -p1 --forward < ../UniXNU-uke/tools/pad7/patches/genispi-dma-irq.patch || true
+          fi
+          if [ -d "$OUT/tree/drivers/NativeRamBlock" ] && [ -f ../UniXNU-uke/tools/pad7/patches/ramblock-zerocopy-4m.patch ]; then
+            patch -d "$OUT/tree/drivers/NativeRamBlock" -p1 --forward < ../UniXNU-uke/tools/pad7/patches/ramblock-zerocopy-4m.patch || true
+          fi
           echo "UKE_OUT_DIR=$OUT" >> "$GITHUB_ENV"
           echo "target output dir: $OUT"
           if [ "${{ env.UKE_SKIP_PRELINK }}" = "true" ]; then
