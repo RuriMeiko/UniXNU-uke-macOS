@@ -225,7 +225,7 @@ static BOOL readDockAttached(void) {
     self.lowLatencyAsked = NO;
     self.pendingOpcode = 0;
     self.bleBattery = -1;
-    _proto = (UkePenRadioProtocol){0};
+    _proto = UkePenRadioProtocol{};
     [self writeStatus:@"idle"];
 }
 
