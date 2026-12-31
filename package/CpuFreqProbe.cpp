@@ -703,7 +703,8 @@ void governorThread(void *, wait_result_t) {
         if (!&native_adreno_method_stats) return 0;
         return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0];
     };
-    uint64_t frameAbs = 0, frameEnd = 0;
+    uint64_t frameAbs = 0, frameEnd = 0, userGraceAbs = 0;
+    nanoseconds_to_absolutetime(1200000000ull, &userGraceAbs);
     uint32_t submits = gpuSubmitCount();
     uint64_t lastSubmitNs = 0;
     bool haveSubmit = false;
@@ -745,12 +746,11 @@ void governorThread(void *, wait_result_t) {
                 haveSubmit = true;
             }
         }
-        const bool framing = t < frameEnd;
-        if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         const unsigned capPctRaw = tune(4, 100);
         const unsigned capPct = capPctRaw < 40u ? 40u : capPctRaw;
         const bool eco = tune(5, 1) != 0;
         const bool boost = t < boostEnd;
+        const bool userActive = boost || (boostEnd && t < boostEnd + userGraceAbs);
         uint64_t busy[3] = {};   // per mille of the busiest CPU
         uint32_t cpuBusy[kCpus] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
@@ -767,6 +767,10 @@ void governorThread(void *, wait_result_t) {
         winNs += ns;
         uint32_t sumBusyPm = 0;
         for (unsigned c = 0; c < kCpus; ++c) sumBusyPm += cpuBusy[c];
+        // Gate passive background submits (idle wallpaper/cursor/tab redraws) so they do not pin CPU/L3/DDR5X
+        // when the user is not touching the screen and total CPU load is light.
+        const bool framing = (t < frameEnd) && (userActive || sumBusyPm >= 1200);
+        if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         const uint64_t maxBusyPm = (busy[2] > busy[1] ? busy[2] : busy[1]) > busy[0]
             ? (busy[2] > busy[1] ? busy[2] : busy[1]) : busy[0];
         if (!gBrightSave || framing || boost || maxBusyPm >= 500 || sumBusyPm >= 550) {
@@ -811,7 +815,7 @@ void governorThread(void *, wait_result_t) {
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             unsigned want = nonTurboMax;
-            const uint64_t highBusy = eco ? 780 : 550;
+            const uint64_t highBusy = eco ? 780 : 700;
             if (busy[d] < highBusy) {
                 const uint64_t need = (uint64_t)curKHz * busy[d] * (eco ? 130 : 150) / 100000;
                 want = 0;
@@ -839,7 +843,7 @@ void governorThread(void *, wait_result_t) {
                 else if (!eco && d == 2 && busy[1] >= 500) {
                     // Keep X4 warm (>=75% max) when M-cluster (A720) is actively loaded for instant burst handoff.
                     while (want + 1 < l.count && (uint64_t)l.khz[want] * 4 < (uint64_t)l.khz[nonTurboMax] * 3) ++want;
-                } else if (!eco && quietNs[d] < 192000000ull && (!gBrightSave || framing || busy[d] >= 150))
+                } else if (!eco && quietNs[d] < 192000000ull && (userActive || busy[d] >= 250))
                     while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;
             } else {
                 if (!eco && boost) {

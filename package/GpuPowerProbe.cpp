@@ -1851,10 +1851,17 @@ void gpuDcvsThread(void *, wait_result_t) {
         const uint64_t clientHint = __atomic_load_n(&gDcvsClientSubmitHint, __ATOMIC_ACQUIRE);
         uint64_t clientAgeNs = UINT64_MAX;
         if (clientHint && t >= clientHint) absolutetime_to_nanoseconds(t - clientHint, &clientAgeNs);
-        const bool clientRecent = clientAgeNs <= 80000000ull;
-        const bool lightActive = sumBusy * 100 >= sumNs * 3 || clientRecent;
-        const bool displayBound = (lightActive || active) && dispAgeNs <= 180000000ull;
+        const uint32_t nowTouches = hidActivity();
         const bool gpuEco = __atomic_load_n(&native_gpu_dcvs_eco, __ATOMIC_RELAXED) != 0;
+        if (boostAbs && nowTouches != touches) {
+            touches = nowTouches;
+            if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+            touchEnd = t + (gpuEco ? (boostAbs / 4) : boostAbs);
+        }
+        const bool touchRecent = (t < touchEnd);
+        const bool clientRecent = clientAgeNs <= 80000000ull;
+        const bool lightActive = sumBusy * 100 >= sumNs * 8 || (clientRecent && touchRecent);
+        const bool displayBound = (sumBusy * 100 >= sumNs * 20 || (clientRecent && touchRecent)) && dispAgeNs <= 180000000ull;
         const unsigned ecoTop = gpuEco ? (activeFloorCfg > floor ? activeFloorCfg : floor) : kGpuTop;
         const unsigned activeFloor = gpuEco ? floor : activeFloorCfg;
         const uint64_t effIdleNs = gpuEco ? 200000000ull : idleNs;
@@ -1883,16 +1890,10 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (active || lightActive) idleSince = t;
         if (rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
         if (rested) idle = true;
-        if ((active || clientRecent) && idle) {
+        if ((active || (clientRecent && touchRecent)) && idle) {
             idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
         }
-        const uint32_t nowTouches = hidActivity();
-        if (boostAbs && nowTouches != touches) {
-            touches = nowTouches;
-            if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
-            touchEnd = t + (gpuEco ? (boostAbs / 4) : boostAbs);
-        }
-        if (t < touchEnd) {want = ecoTop; reason = 5;}
+        if (touchRecent) {want = ecoTop; reason = 5;}
         else if (t < wakeEnd) {
             const unsigned wake = activeFloor > floor ? activeFloor : (gpuEco ? floor : gpuLevelFor(684));
             if (want < wake) {want = wake; reason = 6;}
