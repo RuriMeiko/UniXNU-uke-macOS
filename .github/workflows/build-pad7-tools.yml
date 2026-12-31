@@ -12,7 +12,7 @@ on:
 
 jobs:
   build-pad7-tools:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4
