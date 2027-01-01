@@ -41,7 +41,7 @@ int main(void) {
     CHECK(pad7_parse_mode("auto") == PAD7_MODE_AUTO);
     CHECK(pad7_parse_mode("unknown") == PAD7_MODE_AUTO);
 
-    // 2. AUTO mode: cool -> 144 Hz, and it stays there while the screen is lit
+    // 2. AUTO mode: cool -> 144 Hz, active GPU (>=18%) -> 95% foreground boost, idle GPU -> 82% smooth hold
     Pad7PerfState st;
     pad7_perf_init(&st);
     Pad7PerfInput in = {
@@ -50,12 +50,12 @@ int main(void) {
         .idle_sec = 0, .now_ms = 1000, .mode = PAD7_MODE_AUTO,
     };
     Pad7PerfTarget t = pad7_perf_step(&st, &in);
-    CHECK(t.panel_hz == 144 && t.thermal == PAD7_THERMAL_NORMAL && t.frame_pct == 55 && t.sched_place == 123);
+    CHECK(t.panel_hz == 144 && t.thermal == PAD7_THERMAL_NORMAL && t.frame_pct == 95 && t.hold_ms == 350 && t.sched_place == 123);
 
-    // The first touch after a pause must find 144 Hz
-    in.idle_sec = 600; in.now_ms = 6500;
+    // The first touch after a pause (low GPU busy) must find 144 Hz and 82% smooth animation hold
+    in.idle_sec = 600; in.now_ms = 6500; in.gpu_busy_pct = 5;
     t = pad7_perf_step(&st, &in);
-    CHECK(t.panel_hz == 144 && t.frame_pct == 55);
+    CHECK(t.panel_hz == 144 && t.frame_pct == 82 && t.hold_ms == 220);
 
     // 3. A GPU die at 70 C, as after any animation, changes nothing: the case is what counts
     in.idle_sec = 0; in.now_ms = 12000; in.gpu_temp_dC = 700;
