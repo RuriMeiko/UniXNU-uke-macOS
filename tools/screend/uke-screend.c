@@ -134,7 +134,43 @@ static int windowServerReady(void) {
     return 0;
 }
 
+static int powerdDisplayOn(void) {
+    CFDictionaryRef all = NULL;
+    if (IOPMCopyAssertionsByProcess(&all) != kIOReturnSuccess || !all) return -1;
+    int found = 0;
+    const CFIndex n = CFDictionaryGetCount(all);
+    const void **pids = calloc((size_t)n + 1, sizeof *pids);
+    const void **lists = calloc((size_t)n + 1, sizeof *lists);
+    if (pids && lists) CFDictionaryGetKeysAndValues(all, pids, lists);
+    for (CFIndex i = 0; pids && lists && i < n && !found; ++i) {
+        int pid = 0;
+        CFNumberGetValue(pids[i], kCFNumberIntType, &pid);
+        char proc[64] = "";
+        if (proc_name(pid, proc, sizeof proc) <= 0 || strcmp(proc, "powerd") != 0) continue;
+        for (CFIndex k = 0; k < CFArrayGetCount(lists[i]) && !found; ++k) {
+            CFDictionaryRef a = CFArrayGetValueAtIndex(lists[i], k);
+            CFNumberRef level = CFDictionaryGetValue(a, kIOPMAssertionLevelKey);
+            int on = 0;
+            if (!level || !CFNumberGetValue(level, kCFNumberIntType, &on) || !on) continue;
+            CFStringRef name = CFDictionaryGetValue(a, kIOPMAssertionNameKey);
+            char text[128] = "";
+            if (name && CFStringGetCString(name, text, sizeof text, kCFStringEncodingUTF8) &&
+                strstr(text, "display is on")) {
+                found = 1;
+            }
+        }
+    }
+    free(pids);
+    free(lists);
+    CFRelease(all);
+    return found;
+}
+
 static int displayAsleep(void) {
+    // Authoritative check via powerd's "Powerd - Prevent sleep while display is on" assertion:
+    // works identically both when logged in and at loginwindow/OPDUnlock (uid 0) with zero SkyLight/TCC dependency.
+    const int on = powerdDisplayOn();
+    if (on >= 0) return !on;
     if (!windowServerReady()) return 0;
     const CGDirectDisplayID id = CGMainDisplayID();
     return id != kCGNullDirectDisplay && CGDisplayIsAsleep(id) != 0;
@@ -203,13 +239,19 @@ static void lockAndSleep(uint32_t myGen) {
         if (atomic_load(&gOffGen) != myGen || !getScreenOff()) return;
         usleep(100000);
     }
+    if (displayAsleep()) {
+        atomic_store(&gLastDisplayAsleep, 1);
+        return;
+    }
     atomic_store(&gSleepGraceUntil, uptimeNs() + 4ull * NSEC_PER_SEC);
     char *argv[] = {"/usr/bin/pmset", "displaysleepnow", NULL};
     if (run(argv) != 0) say("the display would not sleep", "");
     // If user pressed power while pmset displaysleepnow was spawning, silently nudge powerd back awake.
     if (atomic_load(&gOffGen) != myGen || !getScreenOff()) {
-        static IOPMAssertionID cancelId = 0;
-        IOPMAssertionDeclareUserActivity(CFSTR("uke-screend: cancel displaysleep"), kIOPMUserActiveLocal, &cancelId);
+        if (atomic_load(&gOffGen) != myGen) {
+            static IOPMAssertionID cancelId = 0;
+            IOPMAssertionDeclareUserActivity(CFSTR("uke-screend: cancel displaysleep"), kIOPMUserActiveLocal, &cancelId);
+        }
         return;
     }
     for (int i = 0; i < 40; ++i) {
