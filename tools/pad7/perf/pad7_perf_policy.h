@@ -211,12 +211,16 @@ static inline Pad7PerfTarget pad7_perf_step(Pad7PerfState *st, const Pad7PerfInp
         break;
     case PAD7_MODE_AUTO:
     default:
-        // AUTO: 144 Hz + full SM7675 burst on touch (350ms), while keeping non-touch frame floor
-        // lean (55ms @ 55%, 75ms hold) so Dynamic Aerial wallpaper / video does not pin A720/X4
-        // at 2.6-2.8 GHz or trip GPU thermal caps (therm_caps).
+        // AUTO: 144 Hz + snappy burst on touch (600ms) and smooth animation hold (220ms @ 82%),
+        // plus OPPO #499-style active foreground GPU rendering boost (gpu_busy >= 18% -> 95% / 350ms)
+        // so System Settings transitions, Launchpad, and 60-144 fps web animations never dip mid-frame.
         if (st->thermal == PAD7_THERMAL_NORMAL && !low_batt) {
             want_hz = 144;
-            out.touch_ms = 350; out.frame_ms = 55; out.frame_pct = 55; out.hold_ms = 75;
+            if (in->gpu_busy_pct >= 18) {
+                out.touch_ms = 750; out.frame_ms = 200; out.frame_pct = 95; out.hold_ms = 350;
+            } else {
+                out.touch_ms = 600; out.frame_ms = 140; out.frame_pct = 82; out.hold_ms = 220;
+            }
             out.cpu_cap_pct = 100; out.cpu_eco = 0; out.gpu_eco = 0;
         } else if (low_batt) {
             want_hz = 120;
