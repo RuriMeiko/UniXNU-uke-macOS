@@ -243,7 +243,15 @@ static BOOL readDockAttached(void) {
             phase.UTF8String, self.pendingOpcode,
             error.domain ? error.domain.UTF8String : "-", (long)error.code);
     [self.replyFallbackTimer invalidate]; self.replyFallbackTimer = nil;
-    // M80p does not support 0x5f (P81c body double tap): skip cleanly and mark ready!
+    // M80p does not support 0x61 (Screen On) or 0x5f (P81c body double tap): skip cleanly!
+    if (self.pendingOpcode == 0x61 && _proto.step == 0) {
+        fprintf(stderr, "[pad7-pen-radio] skipping 0x61 (no reply on M80p), advancing to step 1 (0x52)\n");
+        _proto.step = 1;
+        self.awaitingReply = NO;
+        self.awaitingWrite = NO;
+        [self sendNext];
+        return;
+    }
     if (self.pendingOpcode == 0x5f && uke_pen_radio_skip_double_tap(&_proto)) {
         fprintf(stderr, "[pad7-pen-radio] skipping 0x5f double-tap (M80p/non-Pro)\n");
         self.awaitingReply = NO;
@@ -605,6 +613,12 @@ static BOOL readDockAttached(void) {
     }
     if (characteristic != self.charFE12 || !self.awaitingReply) return;
     if (error || !characteristic.value.length) return;
+    {
+        const uint8_t *b = (const uint8_t *)characteristic.value.bytes;
+        fprintf(stderr, "[pad7-pen-radio] rx FE12 (%lu B):", (unsigned long)characteristic.value.length);
+        for (NSUInteger i = 0; i < characteristic.value.length; ++i) fprintf(stderr, " %02x", b[i]);
+        fprintf(stderr, "\n");
+    }
     const enum UkePenRadioReply r = uke_pen_radio_accept(&_proto,
                                                          (const uint8_t *)characteristic.value.bytes,
                                                          characteristic.value.length);

@@ -1,0 +1,365 @@
+diff --git a/tools/tablet/OPDTouchControl/Keyboard/OPDKeyboardPanel.swift b/tools/tablet/OPDTouchControl/Keyboard/OPDKeyboardPanel.swift
+index e0a638d..0189a51 100644
+--- a/tools/tablet/OPDTouchControl/Keyboard/OPDKeyboardPanel.swift
++++ b/tools/tablet/OPDTouchControl/Keyboard/OPDKeyboardPanel.swift
+@@ -305,7 +305,7 @@ final class OPDKeyboardBackdropView: NSView {
+             glass.style = .regular
+             glass.isHidden = true
+             if #available(macOS 27.0, *) {
+-                glass.effectIsInteractive = true
++                if glass.responds(to: Selector(("setEffectIsInteractive:"))) { glass.setValue(true, forKey: "effectIsInteractive") }
+             }
+             addSubview(glass)
+         }
+diff --git a/tools/tablet/OPDTouchControl/Keyboard/OPDQuickTypeEngine.swift b/tools/tablet/OPDTouchControl/Keyboard/OPDQuickTypeEngine.swift
+index 3b2f7e0..28ddd58 100644
+--- a/tools/tablet/OPDTouchControl/Keyboard/OPDQuickTypeEngine.swift
++++ b/tools/tablet/OPDTouchControl/Keyboard/OPDQuickTypeEngine.swift
+@@ -28,7 +28,7 @@ actor OPDInlineConverter {
+         func resolve(_ first: Choice?, reading: String) -> Choice {
+             guard let first else { return Choice(text: reading + suffix, consumed: reading.count) }
+             guard !suffix.isEmpty else { return first }
+-            return Choice(text: first.text + reading.dropFirst(first.consumed) + suffix, consumed: reading.count)
++            return Choice(text: first.text + String(reading.dropFirst(first.consumed)) + suffix, consumed: reading.count)
+         }
+     }
+ 
+diff --git a/tools/tablet/OPDTouchControl/OPDHidBridge.mm b/tools/tablet/OPDTouchControl/OPDHidBridge.mm
+index 00f862f..8ca4351 100644
+--- a/tools/tablet/OPDTouchControl/OPDHidBridge.mm
++++ b/tools/tablet/OPDTouchControl/OPDHidBridge.mm
+@@ -4,11 +4,13 @@
+ // Shares Opd2515TouchGesture.h directly with the kernel driver (Opd2515TouchHid.cpp).
+ 
+ #import "OPDHidBridge.h"
++#import <ApplicationServices/ApplicationServices.h>
+ #import <AppKit/AppKit.h>
+ #import <CoreGraphics/CoreGraphics.h>
+ #import <IOKit/IOKitLib.h>
+ #import <IOKit/IOMessage.h>
+ #import <IOKit/hid/IOHIDManager.h>
++#import <IOKit/hidsystem/IOHIDLib.h>
+ #import <CoreFoundation/CoreFoundation.h>
+ #import <objc/message.h>
+ 
+@@ -375,6 +377,62 @@ static void sendCoreDockNotification(CFStringRef notif) {
+ static NSString *const kNotifControlAction  = @"org.unixnu.opdtouch.ControlAction";
+ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
+ 
++// Quartz replacement for the OPD2515 kernel key injector. Needs the Accessibility permission. Main thread only.
++static const uint16_t kUkeNoKey = 0xffff;
++static uint16_t ukeVirtualKey(uint8_t usage) {
++    static const uint8_t base[] = { // HID usages 0x04..0x38
++        0x00,0x0B,0x08,0x02,0x0E,0x03,0x05,0x04,0x22,0x26,0x28,0x25,0x2E,0x2D,0x1F,0x23,0x0C,0x0F,0x01,0x11,0x20,0x09,0x0D,0x07,0x10,0x06,
++        0x12,0x13,0x14,0x15,0x17,0x16,0x1A,0x1C,0x19,0x1D, 0x24,0x35,0x33,0x30,0x31, 0x1B,0x18,0x21,0x1E,0x2A,0x2A,0x29,0x27,0x32,0x2B,0x2F,0x2C };
++    static const uint8_t fkeys[] = {0x7A,0x78,0x63,0x76,0x60,0x61,0x62,0x64,0x65,0x6D,0x67,0x6F};
++    if (usage >= 0x04 && usage < 0x04 + sizeof(base)) return base[usage - 0x04];
++    if (usage == 0x39) return 0x39;
++    if (usage >= 0x3A && usage <= 0x45) return fkeys[usage - 0x3A];
++    switch (usage) {
++        case 0x4A: return 0x73; case 0x4B: return 0x74; case 0x4C: return 0x75; case 0x4D: return 0x77; case 0x4E: return 0x79;
++        case 0x4F: return 0x7C; case 0x50: return 0x7B; case 0x51: return 0x7D; case 0x52: return 0x7E; case 0x64: return 0x0A;
++        default: return kUkeNoKey;
++    }
++}
++static CGEventFlags ukeFlags(uint8_t mods) {
++    CGEventFlags f = 0;
++    if (mods & 0x11) f |= kCGEventFlagMaskControl;
++    if (mods & 0x22) f |= kCGEventFlagMaskShift;
++    if (mods & 0x44) f |= kCGEventFlagMaskAlternate;
++    if (mods & 0x88) f |= kCGEventFlagMaskCommand;
++    return f;
++}
++static void ukePost(uint16_t key, bool down, CGEventFlags flags) {
++    static CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
++    CGEventRef e = CGEventCreateKeyboardEvent(source, key, down);
++    if (!e) return;
++    if ((key >= 0x7B && key <= 0x7E)) flags |= kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn;
++    CGEventSetFlags(e, flags);
++    CGEventPost(kCGHIDEventTap, e);
++    CFRelease(e);
++}
++static BOOL ukePostKbdPacket(const uint8_t *pkt) {
++    opd2515_kbd::KbdInjectDecoded in = {};
++    if (!opd2515_kbd::decodeKbdInjectReport(pkt, in)) return NO;
++    if (in.op == opd2515_kbd::kKbdOpClearAll) { in.mods = 0; memset(in.keys, 0, sizeof(in.keys)); }
++    else if (in.op != opd2515_kbd::kKbdOpSetKeyState) return in.op != opd2515_kbd::kKbdOpConsumerTap;
++    if (!AXIsProcessTrusted()) return NO;
++    void (^apply)(void) = ^{
++        static uint8_t heldMods = 0, held[opd2515_kbd::kKbdMaxKeys] = {0};
++        static const uint16_t modKeys[8] = {0x3B, 0x38, 0x3A, 0x37, 0x3E, 0x3C, 0x3D, 0x36};
++        const CGEventFlags flags = ukeFlags(in.mods);
++        for (uint8_t k : held) if (k && !memchr(in.keys, k, sizeof(in.keys)) && ukeVirtualKey(k) != kUkeNoKey) ukePost(ukeVirtualKey(k), false, flags);
++        uint8_t now = heldMods;
++        for (int i = 0; i < 8; ++i) {
++            const uint8_t bit = (uint8_t)(1u << i);
++            if ((in.mods ^ heldMods) & bit) { now ^= bit; ukePost(modKeys[i], (in.mods & bit) != 0, ukeFlags(now)); }
++        }
++        for (uint8_t k : in.keys) if (k && !memchr(held, k, sizeof(held)) && ukeVirtualKey(k) != kUkeNoKey) ukePost(ukeVirtualKey(k), true, flags);
++        heldMods = in.mods; memcpy(held, in.keys, sizeof(held));
++    };
++    if (NSThread.isMainThread) apply(); else dispatch_async(dispatch_get_main_queue(), apply);
++    return YES;
++}
++
+ // Unconstrained borderless black window positioned strictly below the primary display
+ // (Cocoa y <= 0) to mask an unmirrored AirPlay/VirtualDisplay during a one-time
+ // portrait -> landscape stream upgrade without ever overlapping the built-in OLED.
+@@ -397,6 +455,8 @@ @implementation OPDTouchBridge {
+     double                _lastTouchNormX;
+     double                _lastTouchNormY;
+     IOHIDDeviceRef        _ctrlDev;
++    IOHIDDeviceRef        _ukeKbdDev;
++    BOOL                  _ukeKernelKbdFailed;
+     IOHIDManagerRef       _extKbdMgr;
+     NSMutableSet<NSValue *> *_extKbdSet;
+     IONotificationPortRef _notifyPort;
+@@ -490,6 +550,12 @@ static BOOL isSelfVirtualKeyboard(IOHIDDeviceRef dev) {
+     if (vid == 0x0627 && pid == 0x0001) return YES;
+     // Exclude OPPO Pencil 3 BLE HOGP descriptor (F21 double-tap button, not a typing keyboard).
+     if (vid == 0x00d2 && pid == 0x0580) return YES;
++    // Xiaomi Pad 7 (uke): the kernel's own boot-time input probe looks like a keyboard but has no keys.
++    if (vid == 0x05ac && pid == 0x024f) {
++        CFTypeRef name = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
++        if (name && CFGetTypeID(name) == CFStringGetTypeID() &&
++            CFStringCompare((CFStringRef)name, CFSTR("Offline HID input probe"), 0) == kCFCompareEqualTo) return YES;
++    }
+     CFTypeRef prodRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
+     if (prodRef && CFGetTypeID(prodRef) == CFStringGetTypeID()) {
+         if (CFStringCompare((CFStringRef)prodRef, CFSTR("OPD2515 Virtual Keyboard"), 0) == kCFCompareEqualTo) {
+@@ -643,6 +709,7 @@ - (void)stop {
+     if (_notifyPort)    { IONotificationPortDestroy(_notifyPort); _notifyPort = NULL; }
+     if (_extKbdMgr)     { IOHIDManagerClose(_extKbdMgr, kIOHIDOptionsTypeNone); CFRelease(_extKbdMgr); _extKbdMgr = NULL; }
+     [_extKbdSet removeAllObjects];
++    if (_ukeKbdDev)     { CFRelease(_ukeKbdDev); _ukeKbdDev = NULL; }
+     if (_touchMgr)      { IOHIDManagerClose(_touchMgr, kIOHIDOptionsTypeNone); CFRelease(_touchMgr); _touchMgr = NULL; }
+     if (_hidMgr)        { IOHIDManagerClose(_hidMgr, kIOHIDOptionsTypeNone); CFRelease(_hidMgr); _hidMgr = NULL; }
+     _ctrlDev = NULL;
+@@ -1576,10 +1643,20 @@ + (void)postRemoteCommand:(NSString *)notificationName object:(nullable NSString
+         postNotificationName:notificationName object:obj userInfo:nil deliverImmediately:YES];
+ }
+ 
++// Xiaomi Pad 7 (uke): the kernel's own touch device (NativeHidInput.cpp). Report 3 = ten slots of
++// {flags, contact id, x16, y16} and a contact count; x/y are 0..32767 and already follow the screen's rotation.
++static constexpr size_t kUkeTouchReportLen = 1u + 10u * 6u + 1u;
++static constexpr double kUkeTouchMax = 32767.0;
++
+ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
+                                 IOHIDReportType type, uint32_t reportID,
+                                 uint8_t *report, CFIndex length) {
+     (void)result; (void)sender; (void)type;
++    if (reportID == 3u && report && length >= (CFIndex)kUkeTouchReportLen && report[0] == 3u) {
++        OPDTouchBridge *uke = (__bridge OPDTouchBridge *)ctx;
++        [uke handleUkeTouchReport:report];
++        return;
++    }
+     if (reportID != 1u || !report || length < (CFIndex)opd2515_touch::kTouchReportLen) return;
+     OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
+     [self handleRawTouchReport:report length:(size_t)length];
+@@ -1595,6 +1672,34 @@ static void onTouchScreenRemoved(void *ctx, IOReturn res, void *sender, IOHIDDev
+ // -----------------------------------------------------------------------------
+ // IOKit HID Feature Report (0x27c6:0x9969 Vendor 0xFF00) & Interest Notification
+ // -----------------------------------------------------------------------------
++- (void)handleUkeTouchReport:(const uint8_t *)report {
++    auto frame = self.onDirectTouchFrame;
++    OPDTouchContact contacts[opd2515_touch::kMaxContacts];
++    NSUInteger count = 0;
++    uint32_t down = 0;
++    double firstX = 0.0, firstY = 0.0;
++    for (uint32_t i = 0u; i < 10u; ++i) {
++        const uint8_t *slot = report + 1u + i * 6u;
++        if (!(slot[0] & 1u)) continue;
++        const double x = (slot[2] | (slot[3] << 8)) / kUkeTouchMax;
++        const double y = (slot[4] | (slot[5] << 8)) / kUkeTouchMax;
++        if (down++ == 0u) { firstX = x; firstY = y; }
++        if (count < opd2515_touch::kMaxContacts) contacts[count++] = {slot[1], x, y};
++    }
++    // The producer packs its fingers, so slots do not identify them: keep only the number that is down.
++    const uint32_t prev = _prevTouchMask;
++    _prevTouchMask = down;
++    if (frame && _mode == opd2515_touch::kModeTouch && (down || prev)) frame(contacts, count, false);
++    void (^cb)(BOOL, double, double) = self.onTouchScreenEdge;
++    if (prev == 0u && down == 1u) {
++        _lastTouchNormX = firstX;
++        _lastTouchNormY = firstY;
++        if (cb) cb(YES, firstX, firstY);
++    } else if (prev != 0u && down == 0u) {
++        if (cb) cb(NO, _lastTouchNormX, _lastTouchNormY);
++    }
++}
++
+ - (void)handleRawTouchReport:(const uint8_t *)report length:(size_t)length {
+     (void)length;
+     auto frame = self.onDirectTouchFrame;
+@@ -1674,6 +1779,33 @@ - (void)handleTouchScreenDeviceRemoved {
+     }
+ }
+ 
++// Pad 7: the touch device shares a keyboard's HID device, so reading it needs Input Monitoring as well as Accessibility.
++// Let macOS ask for both, and open the reader as soon as the user has allowed it.
++- (void)ukeAskForPermissions:(IOReturn)touchOpen {
++    if (!AXIsProcessTrusted()) {
++        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES});
++    }
++    if (touchOpen == kIOReturnSuccess) return;
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++        const bool granted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
++        NSLog(@"[OPDTouchControl] input monitoring request granted=%d", granted);
++    });
++    __weak OPDTouchBridge *weakSelf = self;
++    [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:YES block:^(NSTimer *timer) {
++        OPDTouchBridge *me = weakSelf;
++        if (!me || !me->_touchMgr) { [timer invalidate]; return; }
++        IOHIDManagerClose(me->_touchMgr, kIOHIDOptionsTypeNone);
++        if (IOHIDManagerOpen(me->_touchMgr, kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
++            NSLog(@"[OPDTouchControl] touch screen reader opened after permission");
++            [me scanUkeKbdDevices];
++            [timer invalidate];
++        }
++    }];
++}
++
++static void onUkeTouchMgrMatched(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev);
++static void onUkeTouchMgrRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev);
++
+ - (void)setupIOKitBridge {
+     _touchMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+     if (_touchMgr) {
+@@ -1681,11 +1813,27 @@ - (void)setupIOKitBridge {
+             @(kIOHIDVendorIDKey):  @(0x27c6),
+             @(kIOHIDProductIDKey): @(0x9966),
+         };
+-        IOHIDManagerSetDeviceMatching(_touchMgr, (__bridge CFDictionaryRef)tMatch);
++        NSDictionary *ukeCombined = @{
++            @(kIOHIDVendorIDKey):  @(0x05ac),
++            @(kIOHIDProductIDKey): @(0x024f),
++            @(kIOHIDProductKey):   @"Offline HID input probe",
++        };
++        NSDictionary *ukeSplit = @{
++            @(kIOHIDVendorIDKey):  @(0x05ac),
++            @(kIOHIDProductIDKey): @(0x0265),
++            @(kIOHIDProductKey):   @"Offline touch digitizer",
++        };
++        IOHIDManagerSetDeviceMatchingMultiple(_touchMgr, (__bridge CFArrayRef)@[tMatch, ukeCombined, ukeSplit]);
++        IOHIDManagerRegisterDeviceMatchingCallback(_touchMgr, onUkeTouchMgrMatched, (__bridge void *)self);
++        IOHIDManagerRegisterDeviceRemovalCallback(_touchMgr, onUkeTouchMgrRemoved, (__bridge void *)self);
+         IOHIDManagerRegisterInputReportCallback(_touchMgr, onTouchScreenReport, (__bridge void *)self);
+-        IOHIDManagerRegisterDeviceRemovalCallback(_touchMgr, onTouchScreenRemoved, (__bridge void *)self);
+         IOHIDManagerScheduleWithRunLoop(_touchMgr, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+-        IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
++        const IOReturn touchOpen = IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
++        NSLog(@"[OPDTouchControl] touch screen reader open=0x%08x", touchOpen);
++        if (touchOpen == kIOReturnSuccess) {
++            [self scanUkeKbdDevices];
++        }
++        if (geteuid() >= 500 && isSessionOnConsole()) [self ukeAskForPermissions:touchOpen];
+     }
+     _hidMgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+     if (_hidMgr) {
+@@ -1712,6 +1860,64 @@ - (void)setupIOKitBridge {
+     [self attachIORegistryInterest];
+ }
+ 
++static BOOL isUkeCombinedKbdDevice(IOHIDDeviceRef dev) {
++    if (!dev) return NO;
++    int vid = 0, pid = 0;
++    CFTypeRef vRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDVendorIDKey));
++    CFTypeRef pRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductIDKey));
++    if (vRef && CFGetTypeID(vRef) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)vRef, kCFNumberIntType, &vid);
++    if (pRef && CFGetTypeID(pRef) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)pRef, kCFNumberIntType, &pid);
++    if (vid != 0x05ac || pid != 0x024f) return NO;
++    CFTypeRef name = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
++    return name && CFGetTypeID(name) == CFStringGetTypeID() &&
++           CFStringCompare((CFStringRef)name, CFSTR("Offline HID input probe"), 0) == kCFCompareEqualTo;
++}
++
++static void onUkeTouchMgrMatched(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
++    (void)res; (void)sender;
++    if (!isUkeCombinedKbdDevice(dev)) return;
++    OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
++    [self attachUkeKbdDevice:dev];
++}
++
++static void onUkeTouchMgrRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
++    (void)res; (void)sender;
++    OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
++    [self detachUkeKbdDevice:dev];
++}
++
++- (void)attachUkeKbdDevice:(IOHIDDeviceRef)dev {
++    if (!dev || _ukeKbdDev == dev) return;
++    if (_ukeKbdDev) CFRelease(_ukeKbdDev);
++    _ukeKbdDev = (IOHIDDeviceRef)CFRetain(dev);
++    _ukeKernelKbdFailed = NO;
++    NSLog(@"[OPDTouchControl] uke kernel HID keyboard attached (Feature Report 7)");
++}
++
++- (void)detachUkeKbdDevice:(IOHIDDeviceRef)dev {
++    if (!dev || _ukeKbdDev != dev) return;
++    CFRelease(_ukeKbdDev);
++    _ukeKbdDev = NULL;
++    NSLog(@"[OPDTouchControl] uke kernel HID keyboard detached");
++}
++
++- (void)scanUkeKbdDevices {
++    if (!_touchMgr) return;
++    CFSetRef devs = IOHIDManagerCopyDevices(_touchMgr);
++    if (!devs) return;
++    std::vector<IOHIDDeviceRef> arr((size_t)CFSetGetCount(devs), NULL);
++    if (!arr.empty()) {
++        CFSetGetValues(devs, (const void **)arr.data());
++        for (IOHIDDeviceRef d : arr) {
++            if (isUkeCombinedKbdDevice(d)) {
++                [self attachUkeKbdDevice:d];
++                break;
++            }
++        }
++    }
++    CFRelease(devs);
++}
++
+ - (void)attachControlDevice:(IOHIDDeviceRef)dev {
+     if (!dev) return;
+     _ctrlDev = dev;
+@@ -1968,8 +2174,39 @@ - (BOOL)sendKbdInjectPacket:(const uint8_t[opd2515_kbd::kKbdInjectReportLen])pkt
+     const bool teardown = !_started.load();
+     if (!_ctrlDev) {
+         if (teardown) return NO;
+-        [self reconnectIOKitIfNeeded];
+-        if (!_ctrlDev) return NO;
++        opd2515_kbd::KbdInjectDecoded in = {};
++        if (_ukeKbdDev && !_ukeKernelKbdFailed &&
++            opd2515_kbd::decodeKbdInjectReport(pkt, in) &&
++            (in.op == opd2515_kbd::kKbdOpClearAll || in.op == opd2515_kbd::kKbdOpSetKeyState)) {
++            uint8_t rep[9] = { 7u, 0, 0, 0, 0, 0, 0, 0, 0 };
++            if (in.op == opd2515_kbd::kKbdOpSetKeyState) {
++                rep[1] = in.mods;
++                memcpy(rep + 3, in.keys, opd2515_kbd::kKbdMaxKeys);
++            }
++            IOHIDDeviceRef dev = _ukeKbdDev;
++            CFRetain(dev);
++            NSData *reportData = [NSData dataWithBytes:rep length:sizeof(rep)];
++            NSData *origPkt = [NSData dataWithBytes:pkt length:opd2515_kbd::kKbdInjectReportLen];
++            __weak OPDTouchBridge *weakSelf = self;
++            dispatch_async(_hidIoQueue, ^{
++                const uint8_t *b = (const uint8_t *)reportData.bytes;
++                IOReturn rc = IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature, 7, b, 9);
++                if (rc != kIOReturnSuccess) {
++                    rc = IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature, 7, b + 1, 8);
++                }
++                CFRelease(dev);
++                if (rc != kIOReturnSuccess) {
++                    OPDTouchBridge *me = weakSelf;
++                    if (me) {
++                        me->_ukeKernelKbdFailed = YES;
++                        NSLog(@"[OPDTouchControl] uke kernel HID Feature Report 7 failed rc=0x%08x, falling back to Quartz", rc);
++                    }
++                    ukePostKbdPacket((const uint8_t *)origPkt.bytes);
++                }
++            });
++            return YES;
++        }
++        return ukePostKbdPacket(pkt);
+     }
+     IOHIDDeviceRef dev = _ctrlDev;
+     CFRetain(dev);

@@ -54,6 +54,10 @@ void bleReportCallback(void *ctx, IOReturn result, void *, IOHIDReportType type,
     if (result != kIOReturnSuccess || type != kIOHIDReportTypeInput || !report || length <= 0) return;
     auto *st = static_cast<BlePressureState *>(ctx);
     if (!reportId && length >= 2) reportId = report[0];
+    if (st->reportCount < 4) {
+        std::fprintf(stderr, "[pad7-pen] BLE HID rx reportId=%u len=%ld b0=%02x b1=%02x b2=%02x\n",
+                     reportId, (long)length, report[0], length > 1 ? report[1] : 0, length > 2 ? report[2] : 0);
+    }
     if (reportId != 5u) return;
     uint8_t buf[15]{5};
     if (length == 15 && report[0] == 5) {
@@ -240,6 +244,13 @@ int main(int argc, char **argv) {
                 frame.length - UKE_PEN_SPI_PREFIX,
                 frame.continuous_ns,
                 &out, err, sizeof(err));
+        }
+
+        static uint64_t rawFrames = 0;
+        if (++rawFrames <= 10) {
+            std::fprintf(stderr, "[pad7-pen] rawFrame #%llu len=%u seq=%u decRc=%d valid=0x%x err=%s\n",
+                         (unsigned long long)rawFrames, frame.length, frame.sequence, decRc, out.valid,
+                         decRc ? err : "ok");
         }
 
         if (decRc != 0 || !(out.valid & PIANO_PEN_COORDINATES_VALID)) {
